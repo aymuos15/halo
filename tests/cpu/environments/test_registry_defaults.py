@@ -36,6 +36,7 @@ _ENV_KWARGS = {
     "react_search": {},
     "qa_search": {},
     "mcp": {},
+    "undoable": {},
 }
 
 # The turn budget each env class declares; absent means the base 10. Written out, since deriving it from the classes
