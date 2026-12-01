@@ -75,9 +75,16 @@ def _rows_with_nonzero(column: pa.ChunkedArray) -> np.ndarray:
     parts = []
     for chunk in column.chunks:
         offsets = chunk.offsets.to_numpy()
-        nonzero = pc.fill_null(pc.not_equal(chunk.values, 0), False).to_numpy(zero_copy_only=False)
-        counts = np.concatenate(([0], np.cumsum(nonzero, dtype=np.int64)))
-        parts.append(counts[offsets[1:]] > counts[offsets[:-1]])
+        values = chunk.values
+        if values.null_count:
+            values = pc.fill_null(values, 0)
+        # A row holds a nonzero value exactly when the bitwise OR of its values is nonzero.
+        values = values.to_numpy()[offsets[0] : offsets[-1]]
+        filled = offsets[1:] > offsets[:-1]
+        rows = np.zeros(len(chunk), dtype=bool)
+        if filled.any():
+            rows[filled] = np.bitwise_or.reduceat(values, (offsets[:-1] - offsets[0])[filled]) != 0
+        parts.append(rows)
     return np.concatenate(parts) if parts else np.zeros(0, dtype=bool)
 
 

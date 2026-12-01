@@ -45,6 +45,16 @@ def test_mask_matches_row_filter_on_a_sliced_table():
     assert valid_example_mask(dataset).tolist() == _expected(dataset)
 
 
+@pytest.mark.parametrize("mask_type", [pa.int8(), pa.uint8(), pa.int64()])
+def test_mask_matches_row_filter_for_signed_unsigned_and_zero_runs(mask_type):
+    masks = [[0, 0, 0, 1], [0, 0], [], [2, 0], [0, 0, 0], [0], [None, None, 3]]
+    if not pa.types.is_unsigned_integer(mask_type):
+        masks += [[0, -1], [-1]]
+    ids = [[7] * max(len(mask), 1) for mask in masks]
+    dataset = Dataset(pa.table({"input_ids": ids, "attention_mask": pa.array(masks, pa.list_(mask_type))}))
+    assert valid_example_mask(dataset).tolist() == _expected(dataset)
+
+
 @pytest.mark.parametrize(
     "dataset",
     [
