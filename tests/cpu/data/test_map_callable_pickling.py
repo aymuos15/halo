@@ -1,12 +1,14 @@
 #!/usr/bin/env python
-"""A multi-worker coordinated map or filter pickles its callable once (``datasets`` does per worker task, about a
-second each for a captured tokenizer) and writes what a single-process run writes. The cache name comes from the
+"""A multi-worker coordinated map or filter pickles its callable at most once (``datasets`` does per worker task, about
+a second each for a captured tokenizer), and not at all where workers fork and inherit it, and writes what a
+single-process run writes. The cache name comes from the
 bare callable, so ranks at different worker counts name one file."""
 
 import functools
 import json
 import os
 
+import multiprocess
 import pytest
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
@@ -70,6 +72,13 @@ async def _halved(row):
     return {"y": row["x"] // 2}
 
 
+def _expected_pickles(num_proc: int) -> int:
+    """Once in a single process, where datasets fingerprints the bare state; none across forked workers, which inherit
+    it; once across workers started any other way."""
+    forks = (multiprocess.get_start_method(allow_none=True) or multiprocess.get_all_start_methods()[0]) == "fork"
+    return 0 if num_proc > 1 and forks else 1
+
+
 @pytest.fixture(autouse=True)
 def _isolated_cache(monkeypatch, tmp_path):
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
@@ -77,7 +86,7 @@ def _isolated_cache(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("num_proc", [1, _WORKERS])
-def test_a_map_pickles_its_state_once_whatever_the_worker_count(num_proc):
+def test_a_map_pickles_its_state_at_most_once_whatever_the_worker_count(num_proc):
     mapped = coordinated_map(
         _ROWS,
         _scaled,
@@ -89,7 +98,7 @@ def test_a_map_pickles_its_state_once_whatever_the_worker_count(num_proc):
         fn_kwargs={"state": _CountedState(3)},
     )
     assert mapped["y"] == [3 * x + x for x in _ROWS["x"]]
-    assert _CountedState.pickles == 1
+    assert _CountedState.pickles == _expected_pickles(num_proc)
 
 
 def test_every_split_of_a_dataset_dict_shares_the_one_pickle():
@@ -99,7 +108,7 @@ def test_every_split_of_a_dataset_dict_shares_the_one_pickle():
     )
     assert filtered["train"]["x"] == [x for x in _ROWS["x"] if x % 4 == 0]
     assert filtered["test"]["x"] == [0, 4]
-    assert _CountedState.pickles == 1
+    assert _CountedState.pickles == _expected_pickles(_WORKERS)
 
 
 def _rows_and_names(result: Dataset | DatasetDict) -> tuple:
@@ -187,7 +196,7 @@ def _scale_on_rank(rank: int, out_dir: str, per_node: bool) -> None:
 
 @pytest.mark.parametrize("per_node", [False, True], ids=["shared-filesystem", "per-node-storage"])
 def test_every_rank_holds_the_single_process_rows_under_its_cache_name(tmp_path, per_node):
-    """Every rank, writing or reading, pickles the state once and ends on the rows and cache name one process
+    """Every rank, writing or reading, pickles the state at most once and ends on the rows and cache name one process
     writes without workers."""
     reference = coordinated_map(
         _ROWS,
@@ -203,7 +212,8 @@ def test_every_rank_holds_the_single_process_rows_under_its_cache_name(tmp_path,
     run_gloo_ranks(_scale_on_rank, _RANKS, str(tmp_path), per_node, env=env)
     for rank in range(_RANKS):
         record = json.loads((tmp_path / f"rank-{rank}.json").read_text())
-        assert record == {"y": list(reference["y"]), "name": getattr(reference, CACHE_KEY_ATTR), "pickles": 1}
+        expected = {"y": list(reference["y"]), "name": getattr(reference, CACHE_KEY_ATTR)}
+        assert record == {**expected, "pickles": _expected_pickles(_WORKERS)}
 
 
 @pytest.mark.parametrize(
