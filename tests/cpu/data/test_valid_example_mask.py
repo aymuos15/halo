@@ -55,6 +55,17 @@ def test_mask_matches_row_filter_for_signed_unsigned_and_zero_runs(mask_type):
     assert valid_example_mask(dataset).tolist() == _expected(dataset)
 
 
+def test_mask_matches_row_filter_with_trailing_empty_rows_empty_chunks_and_wide_values():
+    chunks = [
+        {"input_ids": [[1], [2]], "attention_mask": [[0, 2**62], []]},
+        {"input_ids": [[], [3]], "attention_mask": [[], []]},
+        {"input_ids": [[4], [5], [6]], "attention_mask": [[-(2**63)], [0, 0], []]},
+    ]
+    dataset = concatenate_datasets([Dataset(pa.table(c)) for c in chunks])
+    assert dataset.data.column("attention_mask").num_chunks == 3
+    assert valid_example_mask(dataset).tolist() == _expected(dataset)
+
+
 @pytest.mark.parametrize(
     "dataset",
     [
