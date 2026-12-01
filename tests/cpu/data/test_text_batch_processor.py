@@ -9,6 +9,7 @@ import pytest
 from datasets import Dataset
 from transformers import PreTrainedTokenizerFast
 
+from halo.data.pipeline.map_cache_key import map_cache_file_name
 from halo.data.pipeline.rejected_rows import build_rejection_row
 from halo.data.pipeline.text_rows import build_text_batch_processor, find_batch_encoder
 from tests.common.tiny_models import word_level_tokenizer
@@ -61,6 +62,16 @@ def test_a_batch_with_no_text_column_is_all_rejection_rows():
     table = process({"text": ["the cat", "a dog"]})
     assert table.column("input_ids").to_pylist() == [build_rejection_row()["input_ids"]] * 2
     assert table.column("attention_mask").to_pylist() == [build_rejection_row()["attention_mask"]] * 2
+
+
+def test_the_tokenizer_keys_the_map_cache():
+    """Two tokenizers that write different ids for the same text must not share a cache file."""
+    dataset = Dataset.from_dict({"text": ["the cat sat"]})
+    names = {
+        map_cache_file_name("map", build_text_batch_processor(word_level_tokenizer(words), 16), dataset, "tok", {})
+        for words in (_WORDS, tuple(reversed(_WORDS)))
+    }
+    assert len(names) == 2
 
 
 def test_find_batch_encoder_vouches_for_a_stock_fast_tokenizer():

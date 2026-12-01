@@ -81,20 +81,33 @@ def _rows_with_nonzero(column: pa.ChunkedArray) -> np.ndarray:
     return np.concatenate(parts) if parts else np.zeros(0, dtype=bool)
 
 
+def _arrow_mask_refusal(dataset: Dataset, filter_field: str) -> str | None:
+    """Why :func:`valid_example_mask` cannot read ``dataset`` off Arrow, or None when it can."""
+    if not isinstance(dataset, Dataset):
+        return f"{type(dataset).__name__} is not a single Dataset"
+    if dataset._indices is not None:
+        return "it has an indices mapping"
+    if filter_field not in dataset.column_names:
+        return f"it has no {filter_field!r} column"
+    for column in (filter_field, "attention_mask"):
+        if column in dataset.column_names and not _is_integer_list(dataset.data.column(column).type):
+            return f"{column!r} is {dataset.data.column(column).type}, not a list of integers"
+    return None
+
+
 def valid_example_mask(dataset: Dataset, filter_field: str = "input_ids") -> np.ndarray | None:
-    """:func:`is_valid_example` of every row at once, read off the Arrow columns without decoding a row to Python.
-    None unless ``filter_field`` and any ``attention_mask`` are integer-list columns of a dataset with no indices
-    mapping: for those, content-bearing is a non-null, non-empty list, and a null mask row keeps its row, as
-    ``mask is None`` does."""
-    if not isinstance(dataset, Dataset) or dataset._indices is not None or filter_field not in dataset.column_names:
+    """:func:`is_valid_example` of every row at once, read off the Arrow columns without decoding a row to Python, or
+    None, with the reason logged, unless ``filter_field`` and any ``attention_mask`` are integer-list columns of a
+    dataset with no indices mapping. Content-bearing is a non-null, non-empty list; a null mask row keeps its row."""
+    refusal = _arrow_mask_refusal(dataset, filter_field)
+    if refusal is not None:
+        if is_local_main_process():
+            logger.info(f"Checking rejected rows one at a time: {refusal}.")
         return None
     ids = dataset.data.column(filter_field)
-    has_mask = "attention_mask" in dataset.column_names
-    mask = dataset.data.column("attention_mask") if has_mask else None
-    if not _is_integer_list(ids.type) or (has_mask and not _is_integer_list(mask.type)):
-        return None
     keep = pc.fill_null(pc.list_value_length(ids), 0).to_numpy(zero_copy_only=False) > 0
-    if has_mask:
+    if "attention_mask" in dataset.column_names:
+        mask = dataset.data.column("attention_mask")
         keep &= _rows_with_nonzero(mask) | pc.is_null(mask).to_numpy(zero_copy_only=False)
     return keep
 

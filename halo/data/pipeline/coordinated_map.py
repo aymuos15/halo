@@ -42,6 +42,8 @@ logger = logging.getLogger(__name__)
 
 # Where :func:`scratch_dataset_maps` redirects coordinated operations, for its block.
 _scratch_cache_dir: str | None = None
+# Live multi-worker callables by cache key, which a worker forked from this process finds in its copy of the memory.
+_inheritable_callables: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 
 # The rows TRL's ``pack_dataset`` packs as one unit: its batched map leaves ``batch_size`` at the datasets default.
 _PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
@@ -138,8 +140,10 @@ def _load_map_callable(payload: bytes, cache_key: str) -> Callable:
     return ForkingPickler.loads(payload)
 
 
-# Live multi-worker callables by cache key, which a worker forked from this process finds in its copy of the memory.
-_inheritable_callables: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+def uses_fork_workers() -> bool:
+    """Whether a ``datasets`` pool started now forks its workers: the start method set, else the platform default,
+    read without fixing it as the process default. On the supported Pythons (<3.13) the default is listed first."""
+    return (multiprocess.get_start_method(allow_none=True) or multiprocess.get_all_start_methods()[0]) == "fork"
 
 
 def _inherited_map_callable(cache_key: str) -> Callable:
@@ -170,8 +174,7 @@ class _PickledOnceCallable:
         return self._fn(*args, **kwargs)
 
     def __reduce__(self):
-        # The start method the pool will use, read without fixing it as the process default.
-        if (multiprocess.get_start_method(allow_none=True) or multiprocess.get_all_start_methods()[0]) == "fork":
+        if uses_fork_workers():
             return _inherited_map_callable, (self._cache_key,)
         if self._payload is None:
             # The pickler the pool's task queue uses, so a worker rebuilds what a per-task pickle would carry.

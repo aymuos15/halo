@@ -6,7 +6,11 @@ import pyarrow as pa
 import pytest
 from datasets import Dataset, concatenate_datasets
 
+from halo.data.pipeline.map_cache_key import CACHE_KEY_ATTR
 from halo.data.pipeline.rejected_rows import is_valid_example, valid_example_mask
+from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.tokenization import tokenize_dataset
+from tests.common.tiny_models import word_level_tokenizer
 
 _ROWS = {
     "input_ids": [[5, 6], [0], [], None, [9], [3, 4, 5], [1]],
@@ -53,6 +57,25 @@ def test_mask_matches_row_filter_on_a_sliced_table():
 )
 def test_mask_declines_what_it_cannot_read_off_arrow(dataset):
     assert valid_example_mask(dataset) is None
+
+
+@pytest.fixture
+def _isolated_datasets_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf_datasets"))
+
+
+@pytest.mark.usefixtures("_isolated_datasets_cache")
+def test_dropped_rows_leave_a_flat_dataset_keyed_apart_from_its_source():
+    """Readers of ``.data`` see only kept rows, as after the row filter, and the stamp names the drop."""
+    config = PreprocessingConfig(model_name_or_path="fake/model", mode="text", max_length=16, num_proc=1)
+    dataset = Dataset.from_dict({"text": ["the cat", "", "a dog", None]})
+
+    tokenized = tokenize_dataset(dataset, word_level_tokenizer(("the", "cat", "a", "dog")), config)
+
+    assert len(tokenized) == 2
+    assert tokenized._indices is None
+    assert tokenized.data.num_rows == 2
+    assert getattr(tokenized, CACHE_KEY_ATTR).endswith("|drop_rejected")
 
 
 if __name__ == "__main__":

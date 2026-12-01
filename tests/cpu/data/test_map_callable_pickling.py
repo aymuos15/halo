@@ -8,7 +8,6 @@ import functools
 import json
 import os
 
-import multiprocess
 import pytest
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
@@ -75,8 +74,7 @@ async def _halved(row):
 def _expected_pickles(num_proc: int) -> int:
     """Once in a single process, where datasets fingerprints the bare state; none across forked workers, which inherit
     it; once across workers started any other way."""
-    forks = (multiprocess.get_start_method(allow_none=True) or multiprocess.get_all_start_methods()[0]) == "fork"
-    return 0 if num_proc > 1 and forks else 1
+    return 0 if num_proc > 1 and coordination.uses_fork_workers() else 1
 
 
 @pytest.fixture(autouse=True)
@@ -109,6 +107,21 @@ def test_every_split_of_a_dataset_dict_shares_the_one_pickle():
     assert filtered["train"]["x"] == [x for x in _ROWS["x"] if x % 4 == 0]
     assert filtered["test"]["x"] == [0, 4]
     assert _CountedState.pickles == _expected_pickles(_WORKERS)
+
+
+def test_without_fork_a_worker_rebuilds_the_callable_from_one_pickle(monkeypatch):
+    monkeypatch.setattr(coordination, "uses_fork_workers", lambda: False)
+    wrapped = coordination._PickledOnceCallable(_scaled, {"state": _CountedState(2)}, "cache-key")
+    rebuild, args = wrapped.__reduce__()
+    assert rebuild is coordination._load_map_callable
+    assert wrapped.__reduce__()[1][0] is args[0]
+    assert rebuild(*args)({"x": [1]}, [0])["y"] == [2]
+    assert _CountedState.pickles == 1
+
+
+def test_a_worker_that_did_not_fork_from_the_mapper_fails_loud():
+    with pytest.raises(RuntimeError, match="no inherited callable"):
+        coordination._inherited_map_callable("cache-key-nobody-registered")
 
 
 def _rows_and_names(result: Dataset | DatasetDict) -> tuple:
