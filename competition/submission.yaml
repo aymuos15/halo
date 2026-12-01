@@ -31,10 +31,21 @@ track: "opt-gemma"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Batched Rust encoding, an Arrow rejected-row mask and a fork-inherited map callable cut the text tokenize stage 2.5x"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: >-
+  Three changes to the raw-text tokenize stage of prepare_dataset.py (halo/data/pipeline and halo/data/preprocessed).
+  First, build_text_batch_processor replaces build_text_row_processor: it makes one encode_batch_fast call per
+  1000-row batch for a stock fast tokenizer, builds input_ids and attention_mask in Arrow at the widths datasets
+  infers, and tokenizes row by row with a logged reason for any other tokenizer. Second, valid_example_mask reads the
+  rejected-row mask off the Arrow columns, and _drop_rejected_rows falls back to the row filter when a column is not
+  an integer list or the dataset has an indices mapping. Third, under fork _PickledOnceCallable pickles only its cache
+  key and each worker takes the callable from inherited memory, which skips the serial pickling of the 27 MB
+  tokenizer and each worker rebuilding it; every multi-worker coordinated map gains from it. In the profile of the
+  base stage (Gemma 4, 39.2 s), the map took about 31.4 s (the Rust tokenizer about 18 s, tokenizer pickling and
+  rebuilds about 5.7 s, per-row Arrow and Python conversion about 4 s, worker imbalance about 1.8 s) and the filter
+  about 7.6 s for 0 rejected rows. The batch_digests_sha256 equals the base's.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +65,12 @@ base_commit: "37fee13fca39a47b7ee4d3b357ec468f66b514ff"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
+  command: "python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-tokenization-cpu16"       # ONE command that reproduces your result
+  config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  hardware: "Intel Core i9-11900K (8 cores, 16 threads), 16 pinned CPUs, no GPU"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+                    # A tokenization row records no GPU, so this names the machine (README, "Measuring an optimization").
+  minutes: 1.2      # how long the command takes on that hardware (70 s from an empty scratch root and HF cache)
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +80,18 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
+  metric: "text-tokens per second over the whole pinned text sample, on 16 pinned CPUs"  # what you measured, for example "tokens per second per GPU" or "task success"
+  unit: "text-tokens/s"
+  baseline: 2662529.2  # headline number WITHOUT your change (base commit, or the base model)
+  value: 6558182.2  # the same WITH it
+  repeats: 3  # how many times you measured each side. At least 3.
   seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
+  conditions: "reference row gemma4-26b-a4b-tokenization-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved repeats per side, base 37fee13fca39a47b7ee4d3b357ec468f66b514ff, gain 2.4631 (+146.31%): the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every repeat: inputs, batch_digests."  # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  points: [{label: "whole sample", baseline: 2662529.2, value: 6558182.2}]  # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -89,11 +101,11 @@ optimization:
   # A reference row gives it (README, "Measuring an optimization").
   # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: ""
+  category: "tokenization"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
+  dataset: "HuggingFaceFW/fineweb-edu"
+  subset: "sample-10BT"
   dataset_reason: ""
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
@@ -148,18 +160,41 @@ final_review: false
 #   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
-trajectories: []
+trajectories: []  # TODO: scan with trufflehog, redact, compress, then list the HuggingFace address or committed path.
 builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+writeup: ""         # TODO: address of the published writeup (required with final_review: true).
+                    # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+artifacts: ["competition/results/gemma4-26b-a4b-tokenization-cpu16/result.json"]  # paths with logs, traces or profiles
+agents:             # coding agents used: - {name: "Claude Code", model: "..."}
+  - {name: "Claude Code", model: "Claude Opus 5.5 (main session)"}
+  - {name: "Claude Code", model: "Claude Sonnet 5.5 (subagents)"}
+# free form: anything else the judges should know
+notes: >-
+  The result block is compare.py report's output for this row, unchanged. The same code measured elsewhere, base and
+  change interleaved, 3 runs each, median, 16 pinned CPUs, batch_digests_sha256 equal to the base's on every run:
+  on an AMD Threadripper PRO 9945WX with ECC memory, Gemma 4 from 4.613 to 11.415 M tokens/s (2.47 times), Qwen3
+  2.12 times, Nemotron 1.77, Inkling 1.67, Mistral 1.65, gpt-oss 1.65; on an AMD EPYC 7313 with ECC memory, Gemma 4
+  from 3.289 to 8.360 M tokens/s (2.54 times). On the non-ECC machine above, two of 24 earlier runs, one base and
+  one change, read an input text with a flipped bit (kind as Kind), which inspecting the loaded input confirmed.
+  The stage is now bounded by the Rust encoder, about 13 of the remaining 15 seconds on Gemma 4.
+# free form: where it does not help, what it costs, what you did not test
+limitations: >-
+  Only the raw-text tokenize stage and the rejected-row filter change; chat and VLM rows are tokenized one by one as
+  before. A tokenizer that is not a stock fast tokenizer (a subclass overriding the encode path, a backend with
+  truncation or padding set, a slow tokenizer) takes the row-by-row path, with the reason logged. The Arrow check
+  falls back to the row filter, logging why, when a column is not an integer list or the dataset has an indices
+  mapping. The fork-inherited callable applies under the fork start method only. With nothing rejected, the
+  tokenized dataset keeps the map's own _fingerprint instead of a filter's; the data is identical and Halo keys
+  datasets on its cache stamp. Measured on 16 pinned CPUs in a virtualenv with uv.lock's versions, not yet in the
+  official image; not run on a GPU or multiple ranks.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {model: "google/gemma-4-26B-A4B-it", reference_row: "gemma4-26b-a4b-tokenization-cpu16"}  # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra:
+  model: "google/gemma-4-26B-A4B-it"
+  reference_row: "gemma4-26b-a4b-tokenization-cpu16"
+  # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
