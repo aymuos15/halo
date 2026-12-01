@@ -75,7 +75,15 @@ that reads each mode-specific knob. `PreprocessingConfig` also refuses `--pack_s
 
 Over-length rows are dropped in `chat` and `--is_vlm` mode. `--mode text` instead
 truncates each document to `--max_length` (reserving the last slot for the appended EOS), unless
-`--pack_sequences` is set.
+`--pack_sequences` is set. It encodes each 1000-row batch with one `encode_batch_fast` call of the Rust
+tokenizer when the tokenizer is a stock fast tokenizer, and row by row, logging the reason, when a subclass
+overrides the encode path or the backend sets truncation or padding (`find_batch_encoder`,
+`halo/data/pipeline/text_rows.py`). Both paths write the same ids.
+
+A row is rejected when its `input_ids` are null or empty, or when its `attention_mask` is present and holds no
+nonzero value. The filter reads that off the Arrow columns when `input_ids` and `attention_mask` are integer
+lists and the dataset has no indices mapping (`valid_example_mask`, `halo/data/pipeline/rejected_rows.py`), and
+runs the row filter otherwise.
 
 If dropping empties a split the script raises and names the usual cause: a wrong
 `--conversation_field`, or an `--assistant_message_template` that does not match the rendered
@@ -271,9 +279,10 @@ copies, plus the baked dataset for an S3 or Hub output. The directory is named a
 output first removes the copies a killed bake left there. Completion-only labels are stored at the integer
 width of `input_ids` (`int32`).
 
-A map's callable is pickled once per map, not per worker task (`_PickledOnceCallable`,
-`halo/data/pipeline/coordinated_map.py`), so a 190-worker bake of `HuggingFaceH4/ultrachat_200k` takes 69 s as chat
-rows and 50 s as packed text.
+A map's callable is not pickled per worker task (`_PickledOnceCallable`, `halo/data/pipeline/coordinated_map.py`).
+Under the fork start method the task carries only the cache key and each worker takes the callable from the
+memory it inherited, so no worker rebuilds the tokenizer from bytes. Under any other start method the callable
+is pickled once per map.
 
 The pack runs on the `--num_proc` workers too. TRL packs each 1000-row batch on its own, so every worker
 packs whole batches and the artifact holds the same rows at any worker count. Packed rows store no
