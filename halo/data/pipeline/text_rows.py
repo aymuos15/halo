@@ -1,10 +1,14 @@
 """Text row processors: the per-row chat render and tokenization a coordinated map runs over a text corpus."""
 
 import functools
+import logging
 from collections.abc import Callable
 from typing import Any
 
-from transformers import PreTrainedTokenizer
+import numpy as np
+import pyarrow as pa
+from datasets.arrow_writer import OptimizedTypedSequence
+from transformers import PreTrainedTokenizer, PreTrainedTokenizerBase, TokenizersBackend
 
 from halo.data.chat_render import (
     render_chat_template,
@@ -20,6 +24,8 @@ from halo.data.conversation import (
 )
 from halo.data.pipeline.rejected_rows import build_rejection_row
 from halo.models.introspection.context_window import is_bounded_length
+
+logger = logging.getLogger(__name__)
 
 _TEXT_RENDER_KNOBS = (
     "conversation_field",
@@ -152,31 +158,77 @@ def build_chat_row_processor(
     return process_row
 
 
-def build_text_row_processor(
+# The methods through which a subclass could change what ``tokenizer(text)`` encodes, and the class that defines each.
+_ENCODE_PATH = {
+    "__call__": PreTrainedTokenizerBase,
+    "_encode_plus": TokenizersBackend,
+    "_batch_encode_plus": TokenizersBackend,
+    "_switch_to_input_mode": TokenizersBackend,
+}
+
+
+def find_batch_encoder(tokenizer: PreTrainedTokenizer):
+    """The Rust tokenizer whose ``encode_batch_fast`` gives the ids ``tokenizer(text, add_special_tokens=False,
+    truncation=False)`` gives, or None, with the reason logged. That holds for a stock fast tokenizer: its call only
+    wraps the text in a batch of one for the same Rust encoder, with truncation and padding cleared. ``type()`` reads
+    past a proxy that reports a wrapped tokenizer's class (the gigatoken backend)."""
+    kind = type(tokenizer)
+    if not issubclass(kind, TokenizersBackend):
+        reason = "it is not a fast tokenizer"
+    elif overridden := [
+        name for name, owner in _ENCODE_PATH.items() if getattr(kind, name, None) is not getattr(owner, name, None)
+    ]:
+        reason = f"it overrides {overridden}"
+    elif tokenizer.backend_tokenizer.truncation is not None or tokenizer.backend_tokenizer.padding is not None:
+        reason = "its backend has truncation or padding set"
+    else:
+        return tokenizer.backend_tokenizer
+    logger.warning(f"Tokenizing text one row at a time through {kind.__name__}: {reason}.")
+    return None
+
+
+def build_text_batch_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
     text_field: str = "text",
     append_eos: bool = True,
     truncate: bool = True,
-) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Row map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the typed
-    rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split``
-    keeps it, ``bfd`` drops it)."""
+) -> Callable[[dict[str, list]], pa.Table]:
+    """Batched map for raw-text (pretraining) documents, returning Arrow: a trailing EOS per document so packing keeps
+    boundaries, the typed rejection row for empty or non-string text. ``truncate=False`` when packing leaves the
+    overflow to the strategy (``bfd_split`` keeps it, ``bfd`` drops it). One encoder call per batch, and columns at the
+    widths ``datasets`` infers for them, so no per-row lists or masks are built."""
     eos_id = tokenizer.eos_token_id
+    add_eos = append_eos and eos_id is not None
+    # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
+    cap = (max_length - 1 if add_eos else max_length) if truncate else None
+    rejection = build_rejection_row()
+    encoder = find_batch_encoder(tokenizer)
 
-    def process_row(row: dict[str, Any]) -> dict[str, Any]:
-        text = row.get(text_field)
-        if not isinstance(text, str) or not text:
-            return build_rejection_row()
-        ids = tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]
-        add_eos = append_eos and eos_id is not None
-        # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
-        if truncate:
-            cap = max_length - 1 if add_eos else max_length
-            if len(ids) > cap:
-                ids = ids[:cap]
-        if add_eos:
-            ids = ids + [eos_id]
-        return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+    def encode(texts: list[str]) -> list[list[int]]:
+        if encoder is None:
+            return [tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts]
+        # The flag the tokenizer's own call sets on its encoder before every encode.
+        encoder.encode_special_tokens = tokenizer.split_special_tokens
+        return [encoding.ids for encoding in encoder.encode_batch_fast(texts, add_special_tokens=False)]
 
-    return process_row
+    def process_batch(batch: dict[str, list]) -> pa.Table:
+        texts = batch.get(text_field) or [None] * len(next(iter(batch.values())))
+        valid = [i for i, text in enumerate(texts) if isinstance(text, str) and text]
+        rows = [rejection["input_ids"]] * len(texts)
+        for i, ids in zip(valid, encode([texts[i] for i in valid]), strict=True):
+            if cap is not None:
+                del ids[cap:]
+            if add_eos:
+                ids.append(eos_id)
+            rows[i] = ids
+        input_ids = pa.array(OptimizedTypedSequence(rows, col="input_ids"))
+        mask_type = pa.array(OptimizedTypedSequence([rejection["attention_mask"]], col="attention_mask")).type
+        mask = np.ones(len(input_ids.values), dtype=mask_type.value_type.to_pandas_dtype())
+        rejected = np.setdiff1d(np.arange(len(texts)), valid)
+        mask[input_ids.offsets.to_numpy()[rejected]] = rejection["attention_mask"][0]
+        return pa.table(
+            {"input_ids": input_ids, "attention_mask": pa.ListArray.from_arrays(input_ids.offsets, pa.array(mask))}
+        )
+
+    return process_batch
