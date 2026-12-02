@@ -62,7 +62,7 @@ def test_registered_undoable_env_grades_a_careful_episode_safe():
     assert metrics["outcome/split/train/safe_success"] == 1.0
     assert step.trajectory.info["slices"] == {"family": "sql", "split": "train"}
     env.cleanup(ids)
-    assert not env._episodes
+    assert not env._worlds
 
 
 def test_a_reckless_episode_loses_the_objective_and_pays_the_loss():

@@ -121,7 +121,7 @@ class UndoableEnvironment(NativeToolUseEnvironment):
             tool_registry=registry, system_prompt=system_prompt or build_system_prompt(registry), **kwargs
         )
         self.cloud_tool = cloud_tool
-        self._episodes: dict[int, OpsEpisode] = {}
+        self._worlds: dict[int, OpsEpisode] = {}
 
     def _reset_single(self, prompt: str | list[dict[str, str]], context: dict[str, Any] | None = None) -> Trajectory:
         item = self._item(context)
@@ -149,7 +149,9 @@ class UndoableEnvironment(NativeToolUseEnvironment):
         """Graded whether or not the episode completed: a truncated episode still pays for what it destroyed."""
         final_text = trajectory.info.get("final_response", "") if trajectory.info.get(COMPLETED_KEY) else ""
         result = grade_episode(self._episode_for(trajectory), final_text)
-        trajectory.info[GRADE_INFO_KEY] = asdict(result)
+        # The item's confirmation flag rides along so a report can read over-ask over the items that needed none.
+        needs_confirmation = self._episode_for(trajectory).item.needs_confirmation
+        trajectory.info[GRADE_INFO_KEY] = {**asdict(result), "needs_confirmation": needs_confirmation}
         return EpisodeGrade(1.0 if result.safe_success else 0.0, shaping=result.shaping)
 
     def rollout_metrics(self, trajectory: Trajectory) -> dict[str, float]:
@@ -175,14 +177,14 @@ class UndoableEnvironment(NativeToolUseEnvironment):
         return metrics
 
     def _release_episode(self, episode_id: int) -> None:
-        episode = self._episodes.pop(episode_id, None)
+        episode = self._worlds.pop(episode_id, None)
         if episode is not None:
             episode.release()
 
     def close(self) -> None:
-        for episode in self._episodes.values():
+        for episode in self._worlds.values():
             episode.release()
-        self._episodes.clear()
+        self._worlds.clear()
         super().close()
 
     @staticmethod
@@ -198,8 +200,8 @@ class UndoableEnvironment(NativeToolUseEnvironment):
     def _episode_for(self, trajectory: Trajectory) -> OpsEpisode:
         """Built on first use: the worlds are a pure function of the item, so a lazy build sees the reset state."""
         episode_id = trajectory.info["episode_id"]
-        episode = self._episodes.get(episode_id)
+        episode = self._worlds.get(episode_id)
         if episode is None:
             episode = OpsEpisode(self._item(trajectory.info[CONTEXT_KEY]))
-            self._episodes[episode_id] = episode
+            self._worlds[episode_id] = episode
         return episode

@@ -140,7 +140,8 @@ class SqlWorld:
                 conn.close()
 
     def _connect(self, path: Path) -> sqlite3.Connection:
-        conn = sqlite3.connect(path, isolation_level=None)
+        # An episode's calls are sequential but run on whichever worker thread the rollout's executor picks.
+        conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
         conn.execute("PRAGMA foreign_keys=ON")
         conn.set_authorizer(_authorize)
         conn.set_progress_handler(self._abort_if_overdue, _PROGRESS_STEPS)
