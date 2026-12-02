@@ -216,7 +216,7 @@ changes.
 | `halo/environments/tools/` | `agent-docs/training-methods/async-grpo/environments/protocols/native-tool-use.md`, `agent-docs/training-methods/async-grpo/environments/tasks/swe.md` |
 | `halo/environments/rollouts/engine_wire.py`, `halo/environments/episodes/candidate_logprobs.py` | `agent-docs/infrastructure/rollout-servers.md`, `agent-docs/training-methods/async-grpo/{episodes,reasoning}.md` |
 | `halo/environments/rollout_config.py` | `agent-docs/reference/architecture.md`, `agent-docs/reference/configuration-reference.md`, `agent-docs/training-methods/async-grpo/evaluation.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
-| `halo/environments/rollouts/eval_runner.py` | `agent-docs/training-methods/async-grpo/evaluation.md`, `agent-docs/reference/scripts-reference.md` |
+| `halo/environments/rollouts/eval_runner.py`, `halo/environments/rollouts/inprocess_chat.py` | `agent-docs/training-methods/async-grpo/evaluation.md`, `agent-docs/reference/scripts-reference.md` |
 | `halo/environments/tools/notes.py` | `agent-docs/training-methods/async-grpo/environments/tasks/code-contests/tools.md`, `agent-docs/training-methods/async-grpo/environments/tasks/code-contests/README.md` |
 | `jinja-templates/qwen3/qwen3.6-reasoning-effort.jinja` | `agent-docs/models/qwen3_5.md`, `agent-docs/training-methods/async-grpo/{reasoning,episodes}.md` |
 | `jinja-templates/qwen3/qwen3.5-reasoning-effort.jinja`, `jinja-templates/qwen3/qwen3.8-reasoning-effort.jinja` | `agent-docs/models/qwen3_5.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |

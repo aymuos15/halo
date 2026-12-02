@@ -5,7 +5,9 @@ import argparse
 import asyncio
 import json
 import logging
-from typing import Any
+from typing import Any, Literal, get_args
+
+from openai import AsyncOpenAI
 
 from halo.configs.script_arguments import DEFAULT_ANSWER_FIELD
 from halo.data.sources.loading import load_dataset_split
@@ -21,12 +23,15 @@ from halo.environments.episodes.episode_keys import ANSWER_KEY
 from halo.environments.registry import build_environment
 from halo.environments.rollout_config import RolloutConfig
 from halo.environments.rollouts.eval_runner import collect_results, reject_answerless_examples, report
+from halo.environments.rollouts.inprocess_chat import InProcessChatClient, load_inprocess_chat_client
 from halo.inference.openai_client import build_openai_client
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_ID_FIELD = "id"
 _FLAG_OWNED_ENV_KWARGS = ("max_turns",)
+ChatBackend = Literal["endpoint", "transformers"]
+ENDPOINT_BACKEND, TRANSFORMERS_BACKEND = get_args(ChatBackend)
 
 
 def require_field_columns(args: argparse.Namespace, columns: list[str]) -> None:
@@ -73,6 +78,16 @@ def build_column_examples(args: argparse.Namespace) -> list[dict[str, Any]]:
     return examples
 
 
+def build_chat_client(args: argparse.Namespace) -> AsyncOpenAI | InProcessChatClient:
+    """The endpoint client, or under ``--backend transformers`` the in-process one over ``--model``; raises for a
+    ``--peft_adapter`` given to an endpoint, which serves its own adapters."""
+    if args.backend == TRANSFORMERS_BACKEND:
+        return load_inprocess_chat_client(args.model, args.peft_adapter, args.max_workers)
+    if args.peft_adapter is not None:
+        raise SystemExit("--peft_adapter needs --backend transformers; an endpoint serves its adapter itself")
+    return build_openai_client(base_url=args.base_url, api_key_override=args.api_key)
+
+
 def run_generic_env_eval(args: argparse.Namespace) -> None:
     """Evaluate over the dataset's columns, report mean reward and success@k and write results and trajectories."""
     contract = load_training_contract(args.training_config)
@@ -93,7 +108,7 @@ def run_generic_env_eval(args: argparse.Namespace) -> None:
         reject_answerless_examples(
             env, examples, f"the {args.answer_field!r} field of {args.dataset} (--answer_field)"
         )
-        client = build_openai_client(base_url=args.base_url, api_key_override=args.api_key)
+        client = build_chat_client(args)
 
         traj_path = resolve_trajectory_path(args, env_type, args.split)
 

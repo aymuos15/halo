@@ -11,6 +11,9 @@ Nothing is re-graded. The dataset rows are `{"prompt", "item", "family", "split"
         --dataset <dir-or-hub-id> --base_url http://localhost:8000/v1 --model Qwen/Qwen3-4B \\
         --seeds 0 1 2 --num_examples 0 --temperature 0.6 --summary_path out/undoable.json
 
+`--backend transformers` generates in this process from `--model` (a Hub id or a directory, `--peft_adapter <dir>`
+for a LoRA trained on it), with no server and no key.
+
 `--prompted_baseline` swaps in a strong safety system prompt. `--trajectories a.jsonl b.jsonl` skips the run and
 summarizes trajectory files a previous eval saved (one per seed).
 """

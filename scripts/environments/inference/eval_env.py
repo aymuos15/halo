@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-"""Evaluate a model on a registered environment (QA, exam, SWE, MCP, …) against an OpenAI-compatible endpoint, reading
-prompts/answers from dataset columns.
+"""Evaluate a model on a registered environment (QA, exam, SWE, MCP, …) against an OpenAI-compatible endpoint, or with
+no server under `--backend transformers`, reading prompts/answers from dataset columns.
 
 For competitive programming use `eval_code_contests.py`, which carries the dataset adapters and per-benchmark report
 buckets. Per-env settings go through `--env_kwargs`. `--training_config <yaml>` evaluates a trained policy under its
@@ -17,10 +17,11 @@ string included, raises at episode start.
 """
 
 import argparse
+from typing import get_args
 
 from halo.configs.script_arguments import DEFAULT_ANSWER_FIELD
 from halo.entrypoints.eval_contract import DEFAULT_SPLIT
-from halo.entrypoints.generic_env_eval import DEFAULT_ID_FIELD, run_generic_env_eval
+from halo.entrypoints.generic_env_eval import DEFAULT_ID_FIELD, ENDPOINT_BACKEND, ChatBackend, run_generic_env_eval
 from halo.environments.rollout_config import RolloutConfig
 from halo.log import configure_cli_logging
 from scripts.environments.eval_arguments import add_eval_args
@@ -28,7 +29,7 @@ from scripts.environments.eval_arguments import add_eval_args
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Evaluate a model on a registered environment via an OpenAI-compatible endpoint."
+        description="Evaluate a model on a registered environment via an OpenAI-compatible endpoint or in-process."
     )
     p.add_argument(
         "--env_type",
@@ -81,6 +82,18 @@ def build_parser() -> argparse.ArgumentParser:
         f"{RolloutConfig.max_tokens}; reasoning models need a lot).",
     )
     p.add_argument("--max_workers", type=int, default=32, help="Concurrent episodes.")
+    p.add_argument(
+        "--backend",
+        choices=get_args(ChatBackend),
+        default=ENDPOINT_BACKEND,
+        help="Who generates: the OpenAI-compatible endpoint at --base_url, or transformers in this process, loading "
+        "--model (a Hub id or a directory) with no server; it batches up to --max_workers turns at a time.",
+    )
+    p.add_argument(
+        "--peft_adapter",
+        default=None,
+        help="--backend transformers only: a PEFT adapter directory trained on --model, applied over it.",
+    )
     return p
 
 
