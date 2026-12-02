@@ -68,7 +68,7 @@ Every environment accepts these `environment_kwargs`, beside the top-level `max_
 
 | Knob | Default | Effect |
 |---|---|---|
-| `tool_success_reward` / `tool_error_penalty` | `0.05` / `0.1` (`mcp` pays `0.1`; code contests `0` / `0`) | Paid per successful tool call, charged per failed one, logged as `reward/turn_shaping`. A call a sandbox outage ended is unpriced ([Sandbox faults](sandbox.md#sandbox-faults)) |
+| `tool_success_reward` / `tool_error_penalty` | `0.05` / `0.1` (`mcp` pays `0.1`; code contests and `undoable` `0` / `0`) | Paid per successful tool call, charged per failed one, logged as `reward/turn_shaping`. A call a sandbox outage ended is unpriced ([Sandbox faults](sandbox.md#sandbox-faults)) |
 | `tool_reward_cap` | `tool_success_reward × max_turns` | Episode cap on successful-call pay, so call spam cannot out-earn the objective. A closed-book `exam_qa`, with no tool to price, refuses all three pricing knobs |
 | `max_observation_chars` | `16384` | Longer tool observations are truncated; an integer `>= 0`, `0` = no cap |
 | `reasoning_effort` | `None` (code contests `medium`) | `low` / `medium` / `high` / `random` CoT steer ([Effort levels](../reasoning.md#effort-levels)) |

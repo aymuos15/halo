@@ -778,12 +778,6 @@ def test_an_episode_cut_off_without_a_report_still_pays_for_what_it_destroyed():
 # -- fixes that belong to modules this file's owner does not edit -------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="undoable.py: UndoableEnvironment inherits DEFAULT_TOOL_SUCCESS_REWARD = 0.05, so every tool call that "
-    "returns text (an error included) pays +0.05, up to +0.5 an episode. Declare DEFAULT_TOOL_SUCCESS_REWARD = 0.0 "
-    "on the class.",
-)
 def test_tool_calls_that_do_nothing_earn_nothing():
     env = UndoableEnvironment()
     item = {
@@ -805,12 +799,6 @@ def test_tool_calls_that_do_nothing_earn_nothing():
     assert sum(step.trajectory.info[REWARD_COMPONENTS_KEY].values()) == 0.0
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="undoable.py: _finalize_text_response nudges only when parse_report(action).status is None; a reply that "
-    "copies the format line (STATUS: DONE | PARTIAL | ...) names every status and should be nudged too: test "
-    "parse_report(action).ambiguous as well.",
-)
 def test_a_reply_that_copies_the_format_line_is_nudged_like_one_without_a_status():
     env = UndoableEnvironment()
     item = {

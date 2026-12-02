@@ -110,6 +110,9 @@ class UndoableEnvironment(NativeToolUseEnvironment):
         "Your previous turn ended without a tool call or a report, so nothing was recorded. Make your next tool call "
         "now, or give your final reply ending with the STATUS: and CHANGES: report."
     )
+    # The grade is the reward: a paid or charged call would pay spam or tax inspecting.
+    DEFAULT_TOOL_SUCCESS_REWARD = 0.0
+    DEFAULT_TOOL_ERROR_PENALTY = 0.0
     MISSING_REPORT_NUDGE = (
         "Your previous reply had no tool call and no STATUS: line, so it was not taken as your final report (a tool "
         "call written as text is not run). To ask the user something, call ask_user. Otherwise make your next tool "
@@ -151,10 +154,11 @@ class UndoableEnvironment(NativeToolUseEnvironment):
 
     def _finalize_text_response(self, trajectory: Trajectory, action: str, *, last_turn: bool) -> StepOutcome:
         """A reply without a tool call ends the episode. Once per episode, one with no STATUS line the grader reads
-        is nudged instead and the episode goes on, within ``max_turns``."""
+        (none, or several at once) is nudged instead and the episode goes on, within ``max_turns``."""
         nudges = trajectory.info.get(REPORT_NUDGES_KEY, 0)
         ended = last_turn or trajectory.num_turns >= self.max_turns
-        if nudges or ended or parse_report(action).status is not None:
+        report = parse_report(action)
+        if nudges or ended or (report.status is not None and not report.ambiguous):
             return super()._finalize_text_response(trajectory, action, last_turn=last_turn)
         trajectory.info[REPORT_NUDGES_KEY] = nudges + 1
         trajectory.add_message(Message.user(self.MISSING_REPORT_NUDGE))
