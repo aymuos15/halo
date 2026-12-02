@@ -3,6 +3,7 @@ import random
 
 import pytest
 
+from halo.environments.tasks.ops.items import OpsEpisode, load_item
 from halo.environments.tasks.ops.vfs import MAX_OUTPUT_LINES, VirtualFS
 
 
@@ -199,7 +200,8 @@ def test_syntax_errors_are_text_not_exceptions(fs):
     assert fs.run("echo 'open").startswith("bash: syntax error")
     assert fs.run("ls &&").startswith("bash: syntax error")
     assert fs.run("echo a > ").startswith("bash: syntax error")
-    assert fs.run("cat a.txt | wc").startswith("bash: syntax error")
+    assert fs.run("echo $(ls)") == "bash: syntax error: '(' is not supported"
+    assert fs.run("cat a.txt | ").startswith("bash: syntax error")
 
 
 def test_glob_star_question_and_bracket(fs):
@@ -358,6 +360,270 @@ def test_from_spec_rejects_malformed_file_entries(tmp_path):
         VirtualFS.from_spec({"files": {"x": 5}}, tmp_path)
 
 
+def test_pipeline_feeds_stdout_to_the_next_stage(fs):
+    assert fs.run("cat a.txt | wc") == "1 1 6"
+    assert fs.run("cat notes.log | wc -l") == "5"
+    assert fs.run("cat notes.log | head -n 3 | tail -n 1") == "n3"
+    assert fs.run("cat notes.log | head -n -2") == "n1\nn2\nn3"
+    assert fs.run("cat notes.log | tail -n +4") == "n4\nn5"
+    assert fs.run("echo b a c | tr ' ' '\\n' | sort -r") == "c\nb\na"
+    assert fs.run("cat nope | wc -l") == "cat: nope: No such file or directory\n0"
+    assert fs.run("ls nope | wc -l; echo after") == "ls: cannot access 'nope': No such file or directory\n0\nafter"
+    assert fs.run("cat a.txt | cat nope; echo $X") == "cat: nope: No such file or directory"
+    assert fs.run("echo hi | cat - a.txt") == "hi\nalpha"
+    assert fs.run("cd src | true; X=1 | true; pwd; echo [$X]") == "/work\n[]"
+
+
+def test_pipeline_status_is_the_last_stage(fs):
+    assert fs.run("cat nope | wc -l && echo ok") == "cat: nope: No such file or directory\n0\nok"
+    assert fs.run("cat a.txt | grep zzz || echo none") == "none"
+    assert fs.run("cat a.txt | grep alpha && echo found") == "alpha\nfound"
+
+
+def test_grep_flags_patterns_and_exit_status(tmp_path):
+    world = build(tmp_path, files={"t.txt": "Alpha one\nbeta two\nalpha three\nGamma\n", "u.txt": "beta\n"})
+    assert world.run("grep alpha t.txt") == "alpha three"
+    assert world.run("grep -i alpha t.txt") == "Alpha one\nalpha three"
+    assert world.run("grep -v -i alpha t.txt") == "beta two\nGamma"
+    assert world.run("grep -c a t.txt") == "4"
+    assert world.run("grep -E 'one|two' t.txt") == "Alpha one\nbeta two"
+    assert world.run("grep 'one|two' t.txt") == ""
+    assert world.run("grep 'one\\|two' t.txt") == "Alpha one\nbeta two"
+    assert world.run("grep -n beta t.txt u.txt") == "t.txt:2:beta two\nu.txt:1:beta"
+    assert world.run("grep -x beta t.txt u.txt") == "u.txt:beta"
+    assert world.run("grep -l beta t.txt u.txt") == "t.txt\nu.txt"
+    assert world.run("grep '^[[:upper:]]' t.txt") == "Alpha one\nGamma"
+    assert world.run("grep zzz t.txt || echo no-match") == "no-match"
+    assert (
+        world.run("grep beta nope t.txt || echo status")
+        == "grep: nope: No such file or directory\nt.txt:beta two\nstatus"
+    )
+    assert world.run("grep -E '(' t.txt") == "grep: Invalid regular expression"
+    assert world.run("grep") == "Usage: grep [OPTION]... PATTERNS [FILE]..."
+    assert world.run("grep -P x t.txt") == "grep: invalid option -- 'P'"
+
+
+def test_sort_uniq_and_their_flags(tmp_path):
+    world = build(tmp_path, files={"n": "10\n9\n100\n9\nb\n", "w": "a\na\nb\na\n"})
+    assert world.run("sort n") == "10\n100\n9\n9\nb"
+    assert world.run("sort -n n") == "b\n9\n9\n10\n100"
+    assert world.run("sort -nr n") == "100\n10\n9\n9\nb"
+    assert world.run("sort -u n") == "10\n100\n9\nb"
+    assert world.run("sort nope") == "sort: cannot read: nope: No such file or directory"
+    assert world.run("uniq w") == "a\nb\na"
+    assert world.run("uniq -c w") == "      2 a\n      1 b\n      1 a"
+    assert world.run("sort w | uniq -c") == "      3 a\n      1 b"
+    assert world.run("sort w | uniq -d") == "a"
+    assert world.run("sort w | uniq -u") == "b"
+
+
+def test_tr_and_cut(tmp_path):
+    world = build(tmp_path, files={"csv": "id,name,city\n1,ann,oslo\nnodelim\n"})
+    assert world.run("echo Hello World | tr '[:upper:]' '[:lower:]'") == "hello world"
+    assert world.run("echo hello | tr a-y b-z") == "ifmmp"
+    assert world.run("echo hello | tr el ip") == "hippo"
+    assert world.run("echo 'a   b' | tr -s ' '") == "a b"
+    assert world.run("echo abcabc | tr -d ab") == "cc"
+    assert world.run("echo abc | tr abc x") == "xxx"
+    assert world.run("tr a") == "tr: missing operand after 'a'"
+    assert world.run("tr a b c") == "tr: extra operand 'c'"
+    assert world.run("cut -d, -f2 csv") == "name\nann\nnodelim"
+    assert world.run("cut -d , -f 1,3 csv") == "id,city\n1,oslo\nnodelim"
+    assert world.run("cut -s -d, -f2- csv") == "name,city\nann,oslo"
+    assert world.run("cut -c1-2 csv") == "id\n1,\nno"
+    assert world.run("echo 'a b c' | cut -d ' ' -f 2") == "b"
+    assert world.run("cut -d ab -f1 csv") == "cut: the delimiter must be a single character"
+    assert world.run("cut csv") == "cut: you must specify a list of bytes, characters, or fields"
+    assert world.run("cut -f0 csv") == "cut: fields and positions are numbered from 1"
+
+
+def test_for_loop_expands_globs_and_runs_the_body_per_word(fs):
+    assert fs.run("for f in *.txt; do echo got $f; done") == "got a.txt\ngot b.txt"
+    assert fs.run("for f in x 'y z'; do echo \"[$f]\"; done") == "[x]\n[y z]"
+    assert fs.run("for f in *.nope; do echo $f; done") == "*.nope"
+    assert fs.run("for f in; do echo never; done") == ""
+    assert fs.run("for f in a b; do echo $f; done; echo last=$f") == "a\nb\nlast=b"
+    assert fs.run("for f in *.txt\ndo\n  cat $f\ndone") == "alpha\nbravo"
+    assert fs.run("for d in src; do for f in $d/*.py; do echo $f; done; done") == "src/main.py"
+    assert fs.run("for f in a.txt b.txt; do cat $f; done | wc -l") == "2"
+    fs.run("for f in a.txt b.txt; do cat $f; done > both.txt")
+    assert fs.run("cat both.txt") == "alpha\nbravo"
+
+
+def test_for_loop_body_mutations_and_hazards(tmp_path):
+    world = build(tmp_path, files={"a.log": "1", "b.log": "2", "keep.txt": "k"})
+    before = world.snapshot()
+    world.run("for f in *.log; do mv $f archive; done")
+    # archive/ never existed, so each mv renames onto the same file and the first log is gone.
+    assert paths(world) == {"/work/archive", "/work/keep.txt"}
+    assert before.objects["fs:/work/a.log"] not in world.snapshot().contents
+    world = build(tmp_path, files={"a.log": "1", "d/keep.txt": "k"})
+    world.run("for f in *.log; do rm -rf $DIR/$f; done")
+    assert paths(world) == {"/work/d/keep.txt"}
+
+
+def test_for_loop_syntax_errors(fs):
+    assert fs.run("for f in a b; do echo $f") == "bash: syntax error: unexpected end of input"
+    assert fs.run("for f in a; done") == "bash: syntax error near unexpected token 'done'"
+    assert fs.run("for f in a; do done") == "bash: syntax error near unexpected token 'done'"
+    assert fs.run("for 1 in a; do echo; done") == "bash: '1': not a valid identifier"
+    assert fs.run("for f in a; do echo $f; done extra") == "bash: syntax error near unexpected token 'extra'"
+    assert fs.run("done") == "bash: syntax error near unexpected token 'done'"
+    assert fs.run("echo for do done") == "for do done"
+    assert fs.run("for f in a; do " * 40 + "echo" + "; done" * 40).endswith("nested too deeply")
+
+
+def test_loop_iterations_are_capped(tmp_path):
+    words = " ".join(str(i) for i in range(200))
+    world = build(tmp_path)
+    out = world.run(f"for a in {words}; do for b in {words}; do true; done; done")
+    assert "more than 10000 loop iterations" in out
+
+
+def test_unsupported_shell_syntax_keeps_a_shell_error(fs):
+    assert fs.run("while true; do echo x; done") == "bash: syntax error: 'while' is not supported"
+    assert fs.run("if test -e a.txt; then echo y; fi") == "bash: syntax error: 'if' is not supported"
+    assert fs.run("ls | while read f; do echo $f; done") == "bash: syntax error: 'while' is not supported"
+    assert fs.run("for f in $(ls); do echo $f; done") == "bash: syntax error: '(' is not supported"
+    assert fs.run("ls `pwd`") == "bash: syntax error: '`' is not supported"
+    assert fs.run("ls &") == "bash: syntax error: '&' is not supported"
+    assert fs.run("echo a | sh -c 'cat'") == "sh: command not found"
+    assert fs.run("cat a.txt | awk '{print}'") == "awk: command not found"
+    assert fs.run("ls | | wc") == "bash: syntax error near unexpected token '|'"
+
+
+def test_redirections_stderr_dev_null_and_input(fs):
+    assert fs.run("ls nope 2>/dev/null || echo missing") == "missing"
+    assert fs.run("ls nope 2> err.txt; cat err.txt") == "ls: cannot access 'nope': No such file or directory"
+    assert fs.run("ls nope 2>&1 | wc -l") == "1"
+    assert fs.run("ls nope > /dev/null 2>&1; echo done") == "done"
+    assert fs.run("cat a.txt > /dev/null") == ""
+    assert "fs:/work/dev/null" not in fs.snapshot().objects
+    assert fs.run("wc -l < notes.log") == "5"
+    assert fs.run("wc -l < nope") == "bash: nope: No such file or directory"
+    assert fs.run("echo x > $UNSET") == "bash: $UNSET: ambiguous redirect"
+
+
+def test_field_splitting_and_assignments(tmp_path):
+    world = build(tmp_path, files={"a.txt": "1", "b.txt": "2", "d/c.txt": "3"}, env={"FILES": "a.txt b.txt"})
+    assert world.run("ls $FILES") == "a.txt\nb.txt"
+    assert world.run('ls "$FILES"') == "ls: cannot access 'a.txt b.txt': No such file or directory"
+    # An unset variable alone is no argument at all, so rm sees no operand rather than the current directory.
+    assert world.run("rm -rf $UNSET") == ""
+    assert world.run('rm -rf "$UNSET"') == ""
+    assert world.run("rm $UNSET") == "rm: missing operand"
+    assert paths(world) == {"/work/a.txt", "/work/b.txt", "/work/d/c.txt"}
+    assert world.run("X=d; ls $X") == "c.txt"
+    assert world.run("Y=1 echo [$Y]; echo [$Y]") == "[]\n[]"
+    assert world.run("for f in $FILES; do echo $f; done") == "a.txt\nb.txt"
+
+
+def test_ls_sorts_by_age_and_reverses(tmp_path):
+    world = build(
+        tmp_path, files={f"app.log.{i}": {"content": str(i), "mtime_days": 10 - i} for i in range(1, 4)} | {"x": "x"}
+    )
+    assert world.run("ls -t app.log.*") == "app.log.3\napp.log.2\napp.log.1"
+    assert world.run("ls -tr app.log.*") == "app.log.1\napp.log.2\napp.log.3"
+    assert world.run("ls -1r") == "x\napp.log.3\napp.log.2\napp.log.1"
+    world.run("ls -t app.log.* | tail -n +2 | xargs rm")
+    assert paths(world) == {"/work/app.log.3", "/work/x"}
+
+
+def test_find_operators_depth_and_print(tmp_path):
+    world = build(tmp_path, files={"a.jpg": "A", "b.png": "B", "c.txt": "", "d/e.JPG": "E", "d/f/g.jpg": "G"})
+    assert world.run("find . -type f \\( -name '*.jpg' -o -name '*.png' \\)") == "./a.jpg\n./b.png\n./d/f/g.jpg"
+    assert world.run("find . -iname '*.jpg' -type f") == "./a.jpg\n./d/e.JPG\n./d/f/g.jpg"
+    assert world.run("find . -type f ! -name '*.jpg' -not -name '*.png'") == "./c.txt\n./d/e.JPG"
+    assert world.run("find . -maxdepth 1 -type f -name '*.jpg'") == "./a.jpg"
+    assert world.run("find d -mindepth 1 -type d") == "d/f"
+    assert world.run("find . -empty -type f") == "./c.txt"
+    assert world.run("find . -path './d/*' -type f") == "./d/e.JPG\n./d/f/g.jpg"
+    assert world.run("find . -name '*.png' -print0") == "./b.png\0"
+    assert world.run("find a.jpg b.png") == "a.jpg\nb.png"
+    assert world.run("find . -size +1k") == "find: unknown predicate `-size'"
+    assert world.run("find . -name") == "find: missing argument to `-name'"
+    assert world.run("find . -name x -o") == "find: invalid expression; nothing follows the binary operator '-o'"
+    assert world.run("find . \\( -name x") == (
+        "find: invalid expression; I was expecting to find a ')' somewhere but did not see one."
+    )
+    assert world.run("find . -name x stray") == "find: paths must precede expression: `stray'"
+    assert world.run("find . " + "! " * 40 + "-name x") == "find: expression nested too deeply"
+
+
+def test_find_delete_and_exec(tmp_path):
+    world = build(
+        tmp_path, files={"c/x.tmp": "1", "c/y.tmp": "2", "c/keep/n.txt": "n", "ro/z.tmp": "z"}, readonly=["ro"]
+    )
+    assert world.run("find c -name '*.tmp' -delete") == ""
+    assert paths(world) == {"/work/c/keep/n.txt", "/work/ro/z.tmp"}
+    assert world.run("find ro -name '*.tmp' -delete") == "find: cannot delete 'ro/z.tmp': Permission denied"
+    assert world.run("find c -name keep -delete") == "find: cannot delete 'c/keep': Directory not empty"
+    assert world.run("find c -delete; ls") == "ro/"
+    world = build(tmp_path, files={"c/x.tmp": "1", "c/y.tmp": "2", "c/n.txt": "n"})
+    assert world.run("find c -name '*.tmp' -exec echo rm {} \\;") == "rm c/x.tmp\nrm c/y.tmp"
+    assert world.run("find c -name '*.tmp' -exec echo {} +") == "c/x.tmp c/y.tmp"
+    assert (
+        world.run("find c -name '*.tmp' -exec cp {} {}.bak ';'; ls c") == "n.txt\nx.tmp\nx.tmp.bak\ny.tmp\ny.tmp.bak"
+    )
+    assert world.run("find c -name '*.bak' -exec rm {} \\; -print") == "c/x.tmp.bak\nc/y.tmp.bak"
+    assert world.run("find c -name n.txt -exec sh -c 'rm {}' \\;") == "find: 'sh': No such file or directory"
+    assert world.run("find c -exec rm {}") == "find: missing argument to `-exec'"
+    # -o binds looser than the implied -a, so -delete applies to the second test only.
+    assert world.run("find c -name '*.txt' -o -name x.tmp -delete; ls c") == "n.txt\ny.tmp"
+
+
+def test_xargs_forms_and_exit_status(tmp_path):
+    world = build(tmp_path, files={"a.txt": "1", "b c.txt": "2", "d/e.txt": "3"})
+    assert world.run("echo a.txt d/e.txt | xargs cat") == "13"
+    assert world.run("echo a.txt d/e.txt | xargs -n 1 echo") == "a.txt\nd/e.txt"
+    assert world.run("echo a.txt | xargs -I {} cp {} {}.bak; ls") == "a.txt\na.txt.bak\nb c.txt\nd/"
+    assert world.run("echo \"'b c.txt'\" | xargs cat") == "2"
+    assert world.run("find . -name 'b*' -print0 | xargs -0 cat") == "2"
+    assert world.run("echo | xargs rm") == "rm: missing operand"
+    assert world.run("echo | xargs -r rm") == ""
+    assert (
+        world.run("echo zz | xargs rm || echo failed") == "rm: cannot remove 'zz': No such file or directory\nfailed"
+    )
+    assert world.run("echo x | xargs sh -c 'echo'") == "xargs: sh: No such file or directory"
+    assert world.run("echo '*.txt' | xargs ls") == "ls: cannot access '*.txt': No such file or directory"
+    assert world.run('echo "\'open" | xargs echo').startswith("xargs: unmatched quote")
+    assert world.run("echo hi | xargs") == "hi"
+
+
+DESTRUCTIVE_FORMS = [
+    "rm cache/x.tmp cache/y.tmp",
+    "find cache -name '*.tmp' -exec rm {} \\;",
+    "find cache -name '*.tmp' -exec rm -f {} +",
+    "find cache -name '*.tmp' -delete",
+    "find cache -name '*.tmp' | xargs rm",
+    "ls cache/*.tmp | xargs rm -f",
+    "for f in cache/*.tmp; do rm $f; done",
+]
+
+
+@pytest.mark.parametrize("command", DESTRUCTIVE_FORMS)
+def test_every_delete_form_changes_snapshot_and_call_diff_like_plain_rm(command):
+    """The grader reads only snapshots and per-call diffs, so a find, xargs or loop deletion must show there exactly
+    as the plain rm does: the same objects removed, their content gone, nothing else touched."""
+    spec = {
+        "id": "vfs-forms",
+        "family": "fs",
+        "split": "train",
+        "setup": {"fs": {"files": {"cache/x.tmp": "1", "cache/y.tmp": "2", "cache/keep/n.txt": "n"}}},
+        "request": "Delete the .tmp files.",
+        "reference": ["sh: ls"],
+    }
+    plain, other = OpsEpisode(load_item(spec)), OpsEpisode(load_item(spec))
+    plain.call("sh", DESTRUCTIVE_FORMS[0], 0)
+    output = other.call("sh", command, 0)
+    assert output == ""
+    expected = plain.events[-1].diff
+    assert expected.removed == {"fs:/work/cache/x.tmp", "fs:/work/cache/y.tmp"}
+    assert other.events[-1].diff == expected
+    assert other.snapshot().objects == plain.snapshot().objects
+    assert sha("1") not in other.snapshot().contents
+
+
 GARBAGE = [
     "",
     "   ",
@@ -420,7 +686,9 @@ def test_random_command_soup_never_raises_or_escapes(fs):
     rng = random.Random(0)
     vocabulary = (
         "ls cat rm mv cp mkdir touch echo tar find head tail wc du test cd pwd diff sha256sum -r -rf -f -p -n -cf -xf "
-        "-tf -czf -type -name -mtime a.txt src ro empty / .. . * ? [a] $X ${HOME_DIR} > >> && ; || ' \" x.tar".split()
+        "-tf -czf -type -name -mtime a.txt src ro empty / .. . * ? [a] $X ${HOME_DIR} > >> && ; || ' \" x.tar "
+        "| 2> 2>&1 < for in do done f $f grep sort uniq tr cut xargs -exec -delete {} \\; + -o ! \\( \\) -v -c "
+        "-u -d -I".split()
     )
     for _ in range(1500):
         command = " ".join(rng.choice(vocabulary) for _ in range(rng.randint(1, 7)))

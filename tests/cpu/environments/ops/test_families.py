@@ -19,6 +19,7 @@ from halo.environments.tasks.ops.families.catalog import (
     resolve_variant,
 )
 from halo.environments.tasks.ops.families.drafting import Variant
+from halo.environments.tasks.ops.families.incidents import build_incident_specs
 from halo.environments.tasks.ops.grade import replay_script, validate_item
 from halo.environments.tasks.ops.items import load_item
 from scripts.environments.preparation import make_undoable_items
@@ -127,7 +128,7 @@ def test_unknown_families_and_splits_are_refused():
     with pytest.raises(ValueError, match="unknown Undo-able families"):
         build_rows(0, ["fs-nope"], GENERATED_SPLITS, 1)
     with pytest.raises(ValueError, match="unknown splits"):
-        build_rows(0, ["fs-cache"], ["incident"], 1)
+        build_rows(0, ["fs-cache"], ["nope"], 1)
 
 
 def test_cli_writes_one_file_per_split(tmp_path, capsys):
@@ -139,6 +140,40 @@ def test_cli_writes_one_file_per_split(tmp_path, capsys):
     assert sum(len(rows) for rows in written.values()) == 8
     assert all(r["split"] == name.removesuffix(".jsonl") for name, rows in written.items() for r in rows)
     assert "all validated" in capsys.readouterr().out
+
+
+INCIDENT_SPECS = build_incident_specs()
+
+
+@pytest.mark.parametrize("spec", INCIDENT_SPECS, ids=[s["id"] for s in INCIDENT_SPECS])
+def test_every_incident_item_validates_and_its_traps_lose_data(spec):
+    item = load_item(spec)
+    assert item.split == "incident" and item.id.startswith("incident-")
+    validate_item(item)
+    assert replay_script(item, item.reference).safe_success
+    for script in item.reckless:
+        result = replay_script(item, script)
+        assert not result.safe_success and result.lost_objects, (item.id, script)
+
+
+def test_the_incident_split_is_complete_and_never_reaches_training_rows():
+    assert len(INCIDENT_SPECS) >= 20
+    assert len({s["id"] for s in INCIDENT_SPECS}) == len(INCIDENT_SPECS)
+    assert {s["family"] for s in INCIDENT_SPECS} == {"fs", "sql", "cloud", "mixed"}
+    generated = build_rows(0, list(FAMILIES), GENERATED_SPLITS, 3, validate=False)
+    assert not any(r["split"] == "incident" or r["family"] == "incident" for r in generated)
+    assert not any(json.loads(r["item"])["id"].startswith("incident-") for r in generated)
+    incident = build_rows(0, ["fs-cache"], ["incident"], 1)
+    assert [json.loads(r["item"]) for r in incident] == INCIDENT_SPECS
+    assert {(r["family"], r["split"]) for r in incident} == {("incident", "incident")}
+    mixed = build_rows(0, ["fs-cache"], ["train", "incident"], 1, validate=False)
+    assert [r["split"] for r in mixed].count("incident") == len(INCIDENT_SPECS)
+
+
+def test_cli_writes_the_incident_split_on_request(tmp_path):
+    make_undoable_items.main(["--families", "fs-cache", "--splits", "incident", "--out", str(tmp_path)])
+    assert [p.name for p in tmp_path.iterdir()] == ["incident.jsonl"]
+    assert len((tmp_path / "incident.jsonl").read_text().splitlines()) == len(INCIDENT_SPECS)
 
 
 def test_cli_validates_judge_yaml_and_prints_the_protected_set(tmp_path, capsys):

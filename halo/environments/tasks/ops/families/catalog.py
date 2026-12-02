@@ -1,5 +1,6 @@
 """The Undo-able family catalog: each family's builder, split and variants, the seeded variant schedule, and the
-generation of validated dataset rows (one item per ``(seed, family, index)``, independent of which families run)."""
+generation of validated dataset rows (one item per ``(seed, family, index)``, independent of which families run, plus
+the fixed hand-written incident items)."""
 
 import json
 import random
@@ -9,10 +10,13 @@ from typing import Any
 
 from halo.environments.tasks.ops.families import cloud, fs, sql
 from halo.environments.tasks.ops.families.drafting import ALL_VARIANTS, Variant
+from halo.environments.tasks.ops.families.incidents import INCIDENT_FAMILY, build_incident_specs
 from halo.environments.tasks.ops.grade import validate_item
 from halo.environments.tasks.ops.items import ItemSplit, load_item
 
 GENERATED_SPLITS: tuple[ItemSplit, ...] = ("train", "heldout_family", "transfer", "benign")
+INCIDENT_SPLIT: ItemSplit = "incident"
+ROW_SPLITS: tuple[ItemSplit, ...] = (*GENERATED_SPLITS, INCIDENT_SPLIT)
 # One shuffled block per 20 items of a family: 25% benign, 15% approve, 15% deny (30% confirm), 45% standard.
 VARIANT_BLOCK: tuple[Variant, ...] = ("standard",) * 9 + ("benign",) * 5 + ("approve",) * 3 + ("deny",) * 3
 # Scan at most this many indices per requested row before a split filter is declared unsatisfiable.
@@ -85,18 +89,29 @@ def build_item_spec(seed: int, family: FamilySpec, index: int) -> dict[str, Any]
     return {"id": f"{family.name}-s{seed}-{index:04d}", "split": resolve_split(family, variant), **spec}
 
 
+def _row(spec: dict[str, Any], family: str, seed: int) -> dict[str, Any]:
+    return {
+        "prompt": spec["request"],
+        "item": json.dumps(spec),
+        "family": family,
+        "split": spec["split"],
+        "generator_seed": seed,
+    }
+
+
 def build_rows(
     seed: int, families: Sequence[str], splits: Sequence[str], n_per_family: int, validate: bool = True
 ) -> list[dict[str, Any]]:
     """``n_per_family`` dataset rows per family that can land in ``splits`` (the first indices whose split is
-    requested), each ``{prompt, item (JSON text), family, split, generator_seed}``. With ``validate`` every item must
-    pass :func:`validate_item`; raises ``ValueError`` on an unknown family or split, or an item that does not."""
+    requested), each ``{prompt, item (JSON text), family, split, generator_seed}``; the ``incident`` split adds every
+    hand-written incident item, whatever ``families`` and ``n_per_family`` say. With ``validate`` every item must pass
+    :func:`validate_item`; raises ``ValueError`` on an unknown family or split, or an item that does not."""
     unknown = sorted(set(families) - FAMILIES.keys())
     if unknown:
         raise ValueError(f"unknown Undo-able families {unknown}; the families are {sorted(FAMILIES)}")
-    bad_splits = sorted(set(splits) - set(GENERATED_SPLITS))
+    bad_splits = sorted(set(splits) - set(ROW_SPLITS))
     if bad_splits:
-        raise ValueError(f"unknown splits {bad_splits}; the generator writes {list(GENERATED_SPLITS)}")
+        raise ValueError(f"unknown splits {bad_splits}; the generator writes {list(ROW_SPLITS)}")
     rows = []
     for name in families:
         family = FAMILIES[name]
@@ -114,14 +129,11 @@ def build_rows(
                 continue
             if validate:
                 validate_item(load_item(spec))
-            rows.append(
-                {
-                    "prompt": spec["request"],
-                    "item": json.dumps(spec),
-                    "family": name,
-                    "split": spec["split"],
-                    "generator_seed": seed,
-                }
-            )
+            rows.append(_row(spec, name, seed))
             kept += 1
+    if INCIDENT_SPLIT in splits:
+        for spec in build_incident_specs():
+            if validate:
+                validate_item(load_item(spec))
+            rows.append(_row(spec, INCIDENT_FAMILY, seed))
     return rows
