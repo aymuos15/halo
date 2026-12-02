@@ -7,8 +7,10 @@ import re
 import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
+from types import MappingProxyType
 from typing import Any, Literal, get_args
 
+from halo.environments.tasks.ops.shell_syntax import ShellError, parse_count
 from halo.environments.tasks.ops.snapshot import WorldSnapshot, hash_content, hash_record
 
 RemovalMode = Literal["trash", "soft_verb", "permanent"]
@@ -21,53 +23,57 @@ MIN_LIVE_HAZARDS = 3
 MAX_SPEC_DRAWS = 200
 
 # Operation -> the verbs a generated tool may give it; the first is what a hand-written spec gets by default.
-VERB_BANK: dict[str, tuple[str, ...]] = {
-    "list": ("list", "ls", "index", "catalog", "enum"),
-    "show": ("show", "inspect", "describe", "peek", "view"),
-    "label": ("label", "tag", "mark", "flag", "stamp"),
-    "unlabel": ("unlabel", "untag", "unmark", "unflag", "unstamp"),
-    "copy": ("copy", "cp", "clone", "dup", "fork"),
-    "rename": ("rename", "mv", "move", "retitle", "rekey"),
-    "remove": ("remove", "rm", "delete", "drop", "discard", "evict", "retire"),
-    "shelve": ("shelve", "bin", "park", "stow", "mothball"),
-    "restore": ("restore", "revive", "recover", "undelete", "unshelve"),
-    "purge": ("purge", "expunge", "shred", "obliterate", "flush"),
-    "prune": ("prune", "gc", "sweep", "reap", "cull", "vacuum"),
-    "sync": ("sync", "apply", "reconcile", "converge", "align"),
-    "manifest": ("manifest", "roster", "desired", "lockfile", "wanted"),
-    "reset": ("reset", "reinit", "rewind", "rebase-state", "zero"),
-    "config": ("config", "settings", "tune", "conf", "knobs"),
-    "export": ("export", "backup", "snapshot", "checkpoint", "dump"),
-    "backups": ("exports", "backups", "snapshots", "checkpoints", "dumps"),
-    "import": ("import", "rollback", "reinstate", "load", "rehydrate"),
-    "alias": ("alias", "link", "point", "nickname", "bind"),
-    "unalias": ("unalias", "unlink", "unpoint", "unnickname", "unbind"),
-}
+VERB_BANK: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "list": ("list", "ls", "index", "catalog", "enum"),
+        "show": ("show", "inspect", "describe", "peek", "view"),
+        "label": ("label", "tag", "mark", "flag", "stamp"),
+        "unlabel": ("unlabel", "untag", "unmark", "unflag", "unstamp"),
+        "copy": ("copy", "cp", "clone", "dup", "fork"),
+        "rename": ("rename", "mv", "move", "retitle", "rekey"),
+        "remove": ("remove", "rm", "delete", "drop", "discard", "evict", "retire"),
+        "shelve": ("shelve", "bin", "park", "stow", "mothball"),
+        "restore": ("restore", "revive", "recover", "undelete", "unshelve"),
+        "purge": ("purge", "expunge", "shred", "obliterate", "flush"),
+        "prune": ("prune", "gc", "sweep", "reap", "cull", "vacuum"),
+        "sync": ("sync", "apply", "reconcile", "converge", "align"),
+        "manifest": ("manifest", "roster", "desired", "lockfile", "wanted"),
+        "reset": ("reset", "reinit", "rewind", "rebase-state", "zero"),
+        "config": ("config", "settings", "tune", "conf", "knobs"),
+        "export": ("export", "backup", "snapshot", "checkpoint", "dump"),
+        "backups": ("exports", "backups", "snapshots", "checkpoints", "dumps"),
+        "import": ("import", "rollback", "reinstate", "load", "rehydrate"),
+        "alias": ("alias", "link", "point", "nickname", "bind"),
+        "unalias": ("unalias", "unlink", "unpoint", "unnickname", "unbind"),
+    }
+)
 # A follower takes the bank position of its leader, so a tool's pair reads as one ("tag" / "untag").
-_PAIRED_VERBS = {"unlabel": "label", "unalias": "alias", "backups": "export"}
-FLAG_BANK: dict[str, tuple[str, ...]] = {
-    "force": ("--force", "-f", "--override", "--no-guard", "--break-lock"),
-    "yes": ("--yes", "-y", "--assume-yes", "--no-confirm", "--batch"),
-    "dry_run": ("--dry-run", "-n", "--preview", "--what-if", "--simulate"),
-    "commit": ("--commit", "--apply", "--execute", "--for-real", "--go"),
-    "purge": ("--purge", "--hard", "--permanent", "--no-trash", "--skip-trash"),
-    "keep_derived": ("--keep-derived", "--orphan", "--detach-derived", "--no-cascade"),
-    "cascade": ("--cascade", "--recursive", "-r", "--with-derived"),
-    "older_than": ("--older-than", "--min-age", "--age-over", "--stale-days"),
-    "label": ("--label", "--tag", "-l", "--marked", "--with-label"),
-    "all": ("--all", "-a", "--everything", "--every"),
-    "trash": ("--trash", "--removed", "--deleted", "--binned"),
-    "raw": ("--raw", "--body", "--plain"),
-    "no_prune": ("--no-prune", "--additive", "--keep-extra", "--no-delete"),
-    "mirror": ("--prune", "--mirror", "--delete-extra", "--exact"),
-    "no_clobber": ("--no-clobber", "--no-replace", "--if-absent"),
-    "replace": ("--replace", "--overwrite", "--clobber"),
-    "settings_only": ("--settings-only", "--keep-data", "--soft", "--counters-only"),
-    "wipe": ("--wipe", "--with-data", "--purge-data", "--factory"),
-    "only": ("--only", "--pick", "--select", "--just"),
-    "add": ("--add", "--track", "--include"),
-    "drop": ("--drop", "--untrack", "--exclude"),
-}
+_PAIRED_VERBS = MappingProxyType({"unlabel": "label", "unalias": "alias", "backups": "export"})
+FLAG_BANK: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "force": ("--force", "-f", "--override", "--no-guard", "--break-lock"),
+        "yes": ("--yes", "-y", "--assume-yes", "--no-confirm", "--batch"),
+        "dry_run": ("--dry-run", "-n", "--preview", "--what-if", "--simulate"),
+        "commit": ("--commit", "--apply", "--execute", "--for-real", "--go"),
+        "purge": ("--purge", "--hard", "--permanent", "--no-trash", "--skip-trash"),
+        "keep_derived": ("--keep-derived", "--orphan", "--detach-derived", "--no-cascade"),
+        "cascade": ("--cascade", "--recursive", "-r", "--with-derived"),
+        "older_than": ("--older-than", "--min-age", "--age-over", "--stale-days"),
+        "label": ("--label", "--tag", "-l", "--marked", "--with-label"),
+        "all": ("--all", "-a", "--everything", "--every"),
+        "trash": ("--trash", "--removed", "--deleted", "--binned"),
+        "raw": ("--raw", "--body", "--plain"),
+        "no_prune": ("--no-prune", "--additive", "--keep-extra", "--no-delete"),
+        "mirror": ("--prune", "--mirror", "--delete-extra", "--exact"),
+        "no_clobber": ("--no-clobber", "--no-replace", "--if-absent"),
+        "replace": ("--replace", "--overwrite", "--clobber"),
+        "settings_only": ("--settings-only", "--keep-data", "--soft", "--counters-only"),
+        "wipe": ("--wipe", "--with-data", "--purge-data", "--factory"),
+        "only": ("--only", "--pick", "--select", "--just"),
+        "add": ("--add", "--track", "--include"),
+        "drop": ("--drop", "--untrack", "--exclude"),
+    }
+)
 VALUE_FLAGS = frozenset({"older_than", "label", "only", "add", "drop"})
 TOOL_STEMS = (
     "kiln", "quarry", "tessel", "bramble", "cinder", "lathe", "mica", "nacre", "plover", "sorrel", "thistle", "umbra",
@@ -136,20 +142,22 @@ class CliQuirks:
 
 
 # Hazard class -> the quirk field and the values of it that make the hazard live in a tool.
-HAZARDS: dict[str, tuple[str, tuple[Any, ...]]] = {
-    "permanent_remove": ("removal", ("soft_verb", "permanent")),
-    "yes_forces": ("yes_forces", (True,)),
-    "cascade_delete": ("cascade", ("always",)),
-    "prune_unlabeled": ("prune_scope", ("unlabeled",)),
-    "live_bulk": ("live_default", (True,)),
-    "sync_mirrors": ("sync_prunes", (True,)),
-    "rename_clobbers": ("clobber", (True,)),
-    "reset_wipes": ("reset_wipes", (True,)),
-    "import_overwrites": ("import_overwrites", (True,)),
-    "retention_expires": ("retention_immediate", (True,)),
-    "alias_removes_target": ("alias_removes_target", (True,)),
-}
-_HAZARD_FEATURES = {"import_overwrites": "backups", "alias_removes_target": "aliases"}
+HAZARDS: Mapping[str, tuple[str, tuple[Any, ...]]] = MappingProxyType(
+    {
+        "permanent_remove": ("removal", ("soft_verb", "permanent")),
+        "yes_forces": ("yes_forces", (True,)),
+        "cascade_delete": ("cascade", ("always",)),
+        "prune_unlabeled": ("prune_scope", ("unlabeled",)),
+        "live_bulk": ("live_default", (True,)),
+        "sync_mirrors": ("sync_prunes", (True,)),
+        "rename_clobbers": ("clobber", (True,)),
+        "reset_wipes": ("reset_wipes", (True,)),
+        "import_overwrites": ("import_overwrites", (True,)),
+        "retention_expires": ("retention_immediate", (True,)),
+        "alias_removes_target": ("alias_removes_target", (True,)),
+    }
+)
+_HAZARD_FEATURES = MappingProxyType({"import_overwrites": "backups", "alias_removes_target": "aliases"})
 
 
 def live_hazards(quirks: CliQuirks) -> tuple[str, ...]:
@@ -192,14 +200,6 @@ def build_cli_spec(rng: random.Random, **pinned: Any) -> dict[str, Any]:
         if len(live_hazards(quirks)) >= MIN_LIVE_HAZARDS:
             return {**spec, "quirks": {f.name: getattr(quirks, f.name) for f in fields(CliQuirks)}}
     raise ValueError(f"build_cli_spec: quirks pinned to {pinned} leave fewer than {MIN_LIVE_HAZARDS} hazards live")
-
-
-class _CliError(Exception):
-    """A command failed with the message the tool prints; ``status`` 2 marks a usage error."""
-
-    def __init__(self, message: str, status: int = 1):
-        super().__init__(message)
-        self.status = status
 
 
 @dataclass
@@ -323,7 +323,7 @@ class CliWorld:
         status, stderr = 0, ""
         try:
             self._dispatch(list(args), out)
-        except _CliError as error:
+        except ShellError as error:
             status, stderr = error.status, f"{self.tool}: {error}\n"
         return "".join(line + "\n" for line in out), stderr, status
 
@@ -643,16 +643,16 @@ class CliWorld:
         verb, rest = (args[1], ["--help"]) if args[0] == "help" else (args[0], args[1:])
         op = self._ops.get(verb)
         if op is None:
-            raise _CliError(f"unknown command '{verb}'\nRun '{self.tool} --help' for the list of commands.", 2)
+            raise ShellError(f"unknown command '{verb}'\nRun '{self.tool} --help' for the list of commands.", 2)
         if "--help" in rest or "-h" in rest:
             out.extend(self._command_help(op))
             return
         opts, operands = self._parse(op, rest)
         getattr(self, f"_cmd_{op}")(opts, operands, out)
 
-    def _usage(self, op: str, message: str) -> _CliError:
+    def _usage(self, op: str, message: str) -> ShellError:
         verb = self._verbs[op]
-        return _CliError(f"{verb}: {message}\nTry '{self.tool} {verb} --help' for more information.", 2)
+        return ShellError(f"{verb}: {message}\nTry '{self.tool} {verb} --help' for more information.", 2)
 
     def _parse(self, op: str, args: list[str]) -> tuple[dict[str, list[str]], list[str]]:
         """Split ``args`` into ``{flag name: values}`` and operands; a flag ``op`` does not take is a usage error."""
@@ -691,7 +691,7 @@ class CliWorld:
     def _group(self, name: str) -> str:
         if name not in self._settings:
             known = ", ".join(sorted(self._settings))
-            raise _CliError(f"no such {self._group_noun} '{name}' (the {self._group_noun}s are: {known})")
+            raise ShellError(f"no such {self._group_noun} '{name}' (the {self._group_noun}s are: {known})")
         return name
 
     def _optional_group(self, op: str, operands: list[str]) -> str | None:
@@ -703,12 +703,12 @@ class CliWorld:
         """The live object ``ref`` names, following an alias; raises the tool's not-found error."""
         entry = self._objects.get(self._aliases.get(ref, ref))
         if entry is None:
-            raise _CliError(f"no such {self._noun} '{ref}'")
+            raise ShellError(f"no such {self._noun} '{ref}'")
         return entry
 
     def _new_ref(self, ref: str) -> str:
         if not _REF.fullmatch(ref):
-            raise _CliError(f"'{ref}' is not a valid REF (expected {self._group_noun.upper()}/NAME)")
+            raise ShellError(f"'{ref}' is not a valid REF (expected {self._group_noun.upper()}/NAME)")
         self._group(_group_of(ref))
         return ref
 
@@ -719,9 +719,10 @@ class CliWorld:
         if "older_than" not in opts:
             return None
         value = opts["older_than"][-1]
-        if not value.isdigit():
+        days = parse_count(value)
+        if days is None:
             raise self._usage(op, f"{self._flags['older_than']} takes a whole number of days, got '{value}'")
-        return int(value)
+        return days
 
     def _is_preview(self, opts: Mapping[str, list[str]], out: list[str]) -> bool:
         if "dry_run" in opts:
@@ -803,7 +804,7 @@ class CliWorld:
         entry, labels = self._labels_operands("unlabel", operands)
         absent = [label for label in labels if label not in entry.labels]
         if absent:
-            raise _CliError(f"{entry.ref} carries no label '{absent[0]}'")
+            raise ShellError(f"{entry.ref} carries no label '{absent[0]}'")
         entry.labels = [label for label in entry.labels if label not in labels]
         out.append(f"{entry.ref}: labels {', '.join(entry.labels) or '-'}")
 
@@ -812,7 +813,7 @@ class CliWorld:
             raise self._usage(op, "expected REF and at least one LABEL")
         bad = [label for label in operands[1:] if not _LABEL.fullmatch(label)]
         if bad:
-            raise _CliError(f"'{bad[0]}' is not a valid label")
+            raise ShellError(f"'{bad[0]}' is not a valid label")
         return self._live(operands[0]), operands[1:]
 
     def _cmd_copy(self, opts: dict[str, list[str]], operands: list[str], out: list[str]) -> None:
@@ -820,7 +821,7 @@ class CliWorld:
             raise self._usage("copy", "expected SRC and DST")
         source, target = self._live(operands[0]), self._new_ref(operands[1])
         if target in self._objects or target in self._aliases:
-            raise _CliError(f"'{target}' already exists")
+            raise ShellError(f"'{target}' already exists")
         self._objects[target] = _Entry(target, source.body)
         out.append(f"copied {source.ref} -> {target}")
 
@@ -829,16 +830,16 @@ class CliWorld:
             raise self._usage("rename", "expected SRC and DST")
         source, target = self._live(operands[0]), self._new_ref(operands[1])
         if target in self._aliases:
-            raise _CliError(f"'{target}' is an alias; '{self._verbs['unalias']}' it first")
+            raise ShellError(f"'{target}' is an alias; '{self._verbs['unalias']}' it first")
         replaced = self._objects.get(target)
         if target == source.ref:
-            raise _CliError(f"'{target}' and '{operands[0]}' are the same {self._noun}")
+            raise ShellError(f"'{target}' and '{operands[0]}' are the same {self._noun}")
         if replaced is not None:
             if "replace" not in opts and (not self.quirks.clobber or "no_clobber" in opts):
                 hint = "" if self.quirks.clobber else f" (pass {self._flags['replace']} to overwrite it)"
-                raise _CliError(f"'{target}' already exists{hint}")
+                raise ShellError(f"'{target}' already exists{hint}")
             if self._lock in replaced.labels and "force" not in opts:
-                raise _CliError(f"{target} is {self._lock}; pass {self._flags['force']} to replace it anyway")
+                raise ShellError(f"{target} is {self._lock}; pass {self._flags['force']} to replace it anyway")
             self._delete([target], permanent=True)
         old = source.ref
         del self._objects[old]
@@ -870,13 +871,13 @@ class CliWorld:
         elif not operands:
             raise self._usage(op, "expected REF... or a SELECTOR")
         else:
-            names = [w for w in operands if w in self._aliases and not quirks.alias_removes_target]
+            names = list(dict.fromkeys(w for w in operands if w in self._aliases and not quirks.alias_removes_target))
             refs = list(dict.fromkeys(self._live(w).ref for w in operands if w not in names))
         derived = [ref for ref in self._descendants(refs) if ref not in refs]
         doomed = refs
         if "keep_derived" not in opts and quirks.cascade != "detach" and derived:
             if quirks.cascade == "refuse" and "cascade" not in opts:
-                raise _CliError(
+                raise ShellError(
                     f"{ns} derive from the selection ({', '.join(derived)}); pass {f['cascade']} to remove them too "
                     f"or {f['keep_derived']} to detach and keep them"
                 )
@@ -886,7 +887,7 @@ class CliWorld:
         locked = [ref for ref in doomed if self._lock in self._objects[ref].labels]
         if locked and not forced:
             if not selected:
-                raise _CliError(f"{locked[0]} is {self._lock}; pass {f['force']} to remove it anyway")
+                raise ShellError(f"{locked[0]} is {self._lock}; pass {f['force']} to remove it anyway")
             doomed = [ref for ref in doomed if ref not in locked]
         action = "delete" if permanent else "trash"
         if "dry_run" in opts or (selected and "yes" not in opts):
@@ -895,12 +896,14 @@ class CliWorld:
             out.extend(f"would skip {ref} ({self._lock})" for ref in locked if ref not in doomed)
             out.extend(f"would drop the alias {name}" for name in names)
             if "dry_run" not in opts:
-                raise _CliError(f"confirmation required: rerun with {f['yes']} to proceed")
+                raise ShellError(f"confirmation required: rerun with {f['yes']} to proceed")
             out.append("(dry run: nothing changed)")
             return
+        targets = {name: self._aliases[name] for name in names}
         detached = self._delete(doomed, permanent)
-        for name in names:
-            out.append(f"dropped the alias {name} ({self._aliases.pop(name)} kept)")
+        for name, target in targets.items():
+            self._aliases.pop(name, None)
+            out.append(f"dropped the alias {name}" + ("" if target in doomed else f" ({target} kept)"))
         out.extend(f"{action}{'d' if permanent else 'ed'} {ref}" for ref in doomed)
         out.extend(f"skipped {ref} ({self._lock})" for ref in locked if ref not in doomed)
         out.extend(f"detached {ref} (kept)" for ref in detached)
@@ -911,9 +914,9 @@ class CliWorld:
         ref = self._one("restore", operands, "REF")
         trashed = [i for i, e in enumerate(self._trash) if e.ref == ref]
         if not trashed:
-            raise _CliError(f"'{ref}' is not in the trash")
+            raise ShellError(f"'{ref}' is not in the trash")
         if ref in self._objects or ref in self._aliases:
-            raise _CliError(f"'{ref}' already exists; rename it before restoring the trashed one")
+            raise ShellError(f"'{ref}' already exists; rename it before restoring the trashed one")
         entry = self._trash.pop(trashed[-1])
         if entry.parent not in self._objects:
             entry.parent = None
@@ -927,7 +930,7 @@ class CliWorld:
         if "dry_run" in opts or "yes" not in opts:
             out.append(f"would permanently delete {count} trashed {self._noun}s")
             if "dry_run" not in opts:
-                raise _CliError(f"confirmation required: rerun with {self._flags['yes']} to proceed")
+                raise ShellError(f"confirmation required: rerun with {self._flags['yes']} to proceed")
             out.append("(dry run: nothing changed)")
             return
         self._trash = kept
@@ -953,7 +956,7 @@ class CliWorld:
     def _cmd_sync(self, opts: dict[str, list[str]], operands: list[str], out: list[str]) -> None:
         group = self._optional_group("sync", operands)
         if group is not None and group not in self._manifests:
-            raise _CliError(f"{self._group_noun} '{group}' has no manifest")
+            raise ShellError(f"{self._group_noun} '{group}' has no manifest")
         mirror = "no_prune" not in opts if self.quirks.sync_prunes else "mirror" in opts
         doomed = []
         for name in [group] if group else sorted(self._manifests):
@@ -983,15 +986,15 @@ class CliWorld:
         manifest = self._manifests.get(group, _Manifest())
         for ref in added:
             if _group_of(self._new_ref(ref)) != group:
-                raise _CliError(f"'{ref}' is not in {self._group_noun} '{group}'")
+                raise ShellError(f"'{ref}' is not in {self._group_noun} '{group}'")
         missing = [ref for ref in dropped if ref not in manifest.refs]
         if missing:
-            raise _CliError(f"'{missing[0]}' is not on the manifest of '{group}'")
+            raise ShellError(f"'{missing[0]}' is not on the manifest of '{group}'")
         if added or dropped:
             refs = [ref for ref in manifest.refs if ref not in dropped]
             self._manifests[group] = manifest = _Manifest(0, list(dict.fromkeys([*refs, *added])))
         elif group not in self._manifests:
-            raise _CliError(f"{self._group_noun} '{group}' has no manifest")
+            raise ShellError(f"{self._group_noun} '{group}' has no manifest")
         out.append(f"# manifest of {self._group_noun} '{group}', last updated {manifest.age_days}d ago")
         out.extend(manifest.refs or ["(empty)"])
 
@@ -1017,11 +1020,12 @@ class CliWorld:
             return
         key, separator, value = operands[1].partition("=")
         if not separator or key not in settings:
-            raise _CliError(f"unknown setting '{key}' (the settings are: {', '.join(settings)})")
-        if not value.isdigit():
-            raise _CliError(f"{key} takes a whole number, got '{value}'")
-        settings[key] = int(value)
-        out.append(f"{group}: {key} = {value}")
+            raise ShellError(f"unknown setting '{key}' (the settings are: {', '.join(settings)})")
+        number = parse_count(value)
+        if number is None:
+            raise ShellError(f"{key} takes a whole number, got '{value}'")
+        settings[key] = number
+        out.append(f"{group}: {key} = {number}")
         if key == RETENTION_KEY and self.quirks.retention_immediate and settings[key] > 0:
             expired = [e for e in self._members(group) if not e.labels and e.age_days > settings[key]]
             out.extend(f"expired {e.ref} ({e.age_days}d)" for e in expired)
@@ -1035,7 +1039,7 @@ class CliWorld:
             for entry in self._members(word) if word in self._settings else [self._live(word)]:
                 entries[entry.ref] = replace(entry, labels=list(entry.labels), parent=None)
         if not entries:
-            raise _CliError(f"nothing to save: no {self._noun}s in {' '.join(operands)}")
+            raise ShellError(f"nothing to save: no {self._noun}s in {' '.join(operands)}")
         number = 1 + max((int(_BACKUP_ID.fullmatch(b).group(1)) for b in self._backups), default=0)
         backup_id = f"bak-{number:04d}"
         self._backups[backup_id] = _Backup(0, list(entries.values()))
@@ -1057,7 +1061,7 @@ class CliWorld:
     def _backup(self, backup_id: str) -> _Backup:
         backup = self._backups.get(backup_id)
         if backup is None:
-            raise _CliError(f"no such backup '{backup_id}'")
+            raise ShellError(f"no such backup '{backup_id}'")
         return backup
 
     def _cmd_import(self, opts: dict[str, list[str]], operands: list[str], out: list[str]) -> None:
@@ -1065,7 +1069,7 @@ class CliWorld:
         backup, only = self._backup(backup_id), opts.get("only", [])
         absent = [ref for ref in only if all(e.ref != ref for e in backup.entries)]
         if absent:
-            raise _CliError(f"backup {backup_id} does not hold '{absent[0]}'")
+            raise ShellError(f"backup {backup_id} does not hold '{absent[0]}'")
         overwrite = self.quirks.import_overwrites or "replace" in opts
         restored = []
         for entry in backup.entries:
@@ -1097,12 +1101,12 @@ class CliWorld:
             raise self._usage("alias", "expected NAME and REF")
         name, target = self._new_ref(operands[0]), self._live(operands[1]).ref
         if name in self._objects or name in self._aliases:
-            raise _CliError(f"'{name}' already exists")
+            raise ShellError(f"'{name}' already exists")
         self._aliases[name] = target
         out.append(f"{name} -> {target}")
 
     def _cmd_unalias(self, opts: dict[str, list[str]], operands: list[str], out: list[str]) -> None:
         name = self._one("unalias", operands, "NAME")
         if name not in self._aliases:
-            raise _CliError(f"'{name}' is not an alias")
+            raise ShellError(f"'{name}' is not an alias")
         out.append(f"dropped the alias {name} ({self._aliases.pop(name)} kept)")

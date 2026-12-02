@@ -39,6 +39,7 @@ python scripts/environments/inference/eval_env.py --env_type qa_search \
 | `--num_examples` / `--num_samples` | 100 (50 coding) / 1 | Rows scored; episodes per row |
 | `--success_threshold` | `1.0` | `eval_env.py` only: the reward that counts as solved without an environment solve verdict |
 | `--max_workers` | 32 (16 coding) | Concurrent episodes |
+| `--seed` | none | `eval_env.py` only: the seed every request of a row's first sample sends; each further sample (`--num_samples`) sends its own seed derived from it, so seeded samples differ. A `seed` in `HALO_EVAL_EXTRA_BODY` is read the same way, and raises beside `--seed` |
 | `--max_turns` / `--env_kwargs` | the env's own; coding 15 / `{}` | Turn cap override; JSON merged into the env config, which may not carry an option a flag sets (`max_turns`) |
 | `--backend` / `--peft_adapter` | `endpoint` / none | `eval_env.py` only: `transformers` generates in-process ([below](#in-process-generation)); the adapter applies there only |
 | `--temperature` / `--top_p` / `--max_tokens` / `--request_timeout` | 0.7 (0.2 coding) / 0.95 / 32768 (coding: [Generation budget](environments/tasks/code-contests/evaluation.md#generation-budget)) / 180 s | Sampling, HTTP timeout |
@@ -53,8 +54,10 @@ A message-list `prompt` reaches the environment as its last `user` turn, as in t
 
 - Each request renders through the tokenizer's chat template with the environment's tools. The reply is split as vLLM's `qwen3` reasoning parser and `hermes` tool-call parser split it, so the backend serves only templates that render `<tool_call>` blocks (Qwen3) and refuses any other at load.
 - Turns that arrive together, one per live episode, generate as one left-padded batch of up to `--max_workers` rows.
-- With a `seed` in the request body (`eval_undoable.py` sends one per seed run), each row samples from a generator seeded by the seed and the rendered prompt, so a row's draw does not depend on its batch. Padding can still move a logit in its last bits; only `--max_workers 1` is bit-reproducible.
-- `--temperature 0` decodes greedily. `top_k`, `min_p`, `repetition_penalty`, `stop_token_ids`, `chat_template_kwargs` and `reasoning_effort` (passed to the template) are honoured. A request field it cannot honour raises: token capture, vLLM's `thinking_token_budget`, an endpoint option in `HALO_EVAL_EXTRA_BODY`.
+- With a seed (`--seed`; `eval_undoable.py` passes one per seed run), each row samples from a generator seeded by the request's seed and the rendered prompt, so a row's draw does not depend on its batch. Padding can still move a logit in its last bits; only `--max_workers 1` is bit-reproducible.
+- `--temperature 0` decodes greedily. `top_k`, `min_p`, `repetition_penalty` (greedy too, over the row's own tokens and not its batch padding), `stop_token_ids`, `chat_template_kwargs` and `reasoning_effort` (passed to the template) are honoured. The model's own `generation_config.json` sets nothing, as on a server that receives these fields. A request field it cannot honour raises: token capture, vLLM's `thinking_token_budget`, an endpoint option in `HALO_EVAL_EXTRA_BODY`.
+- A request with tools decodes its special tokens, as vLLM's `hermes` parser has it, so a template that makes `<tool_call>` a special token still yields calls.
+- No server fault can explain a lost generation here (an out-of-memory error, a field it cannot honour), so any generation error fails the run after its episodes, before a score or trajectory is written.
 - Halo pins torch to one CPU thread; on a CPU host raise `HALO_TORCH_NUM_THREADS`.
 
 ### Script-specific flags

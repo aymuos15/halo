@@ -112,6 +112,8 @@ class _Request:
     stop_token_ids: tuple[int, ...]
     row_seed: int
     digest: str
+    keeps_special_tokens: bool
+    """A request with tools decodes its special tokens, as vLLM's ``hermes`` parser has it decode them."""
 
 
 class _SeededSampler(LogitsProcessor):
@@ -130,12 +132,27 @@ class _SeededSampler(LogitsProcessor):
         return torch.full_like(scores, float("-inf")).scatter_(1, picks, 0.0)
 
 
-def _warpers(sampler: tuple[float, float, int, float, float]) -> LogitsProcessorList:
-    """In vLLM's order: penalty, temperature, then the top-k, top-p and min-p filters, each left out when off."""
+class _UnpaddedRepetitionPenalty(LogitsProcessor):
+    """The repetition penalty over each row's own tokens: a row's left padding is no token it saw."""
+
+    def __init__(self, penalty: float, pad_widths: list[int]):
+        self.penalty = RepetitionPenaltyLogitsProcessor(penalty)
+        self.pad_widths = pad_widths
+
+    def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
+        rows = zip(input_ids, scores, self.pad_widths, strict=True)
+        return torch.cat([self.penalty(ids[None, width:], row[None]) for ids, row, width in rows])
+
+
+def _processors(sampler: tuple[float, float, int, float, float], pad_widths: list[int]) -> LogitsProcessorList:
+    """In vLLM's order: the penalty, then for a sampled turn temperature and the top-k, top-p and min-p filters, each
+    left out when off; a greedy turn takes the penalty alone."""
     temperature, top_p, top_k, min_p, repetition_penalty = sampler
     warpers = LogitsProcessorList()
     if repetition_penalty != 1.0:
-        warpers.append(RepetitionPenaltyLogitsProcessor(repetition_penalty))
+        warpers.append(_UnpaddedRepetitionPenalty(repetition_penalty, pad_widths))
+    if temperature == 0.0:
+        return warpers
     warpers.append(TemperatureLogitsWarper(temperature))
     if top_k > 0:
         warpers.append(TopKLogitsWarper(top_k))
@@ -166,6 +183,9 @@ class InProcessChatClient:
         eos = generation_eos if isinstance(generation_eos, list) else [generation_eos]
         self._eos_ids = tuple(i for i in (*eos, tokenizer.eos_token_id) if i is not None)
         self._pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else self._eos_ids[0]
+        # generate() fills every field a request leaves unset from the model's own generation config (its repetition
+        # penalty, suppressed tokens, ...), which a served request never applies; the request sets them all here.
+        model.generation_config = GenerationConfig(eos_token_id=list(self._eos_ids), pad_token_id=self._pad_id)
         self._pending: list[tuple[_Request, asyncio.Future]] = []
         self._flusher: asyncio.Task | None = None
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
@@ -219,6 +239,7 @@ class InProcessChatClient:
             stop_token_ids=tuple(sorted({*self._eos_ids, *(body.get("stop_token_ids") or ())})),
             row_seed=row_seed,
             digest=digest,
+            keeps_special_tokens=bool(given.get("tools")),
         )
 
     async def _flush(self) -> None:
@@ -262,10 +283,10 @@ class InProcessChatClient:
         attention_mask = torch.tensor(
             [[0] * (width - len(r.prompt_ids)) + [1] * len(r.prompt_ids) for r in group], device=device
         )
-        processors = LogitsProcessorList()
+        processors = _processors(sampler, [width - len(r.prompt_ids) for r in group])
         if sampler[0] > 0.0:
             generators = [torch.Generator(device=device).manual_seed(r.row_seed) for r in group]
-            processors.append(_SeededSampler(_warpers(sampler), generators))
+            processors = LogitsProcessorList([_SeededSampler(processors, generators)])
         config = GenerationConfig(
             do_sample=False,
             max_new_tokens=max(r.max_tokens for r in group),
@@ -278,13 +299,17 @@ class InProcessChatClient:
         return [self._reply(r, output[row, width:].tolist(), stop_ids) for row, r in enumerate(group)]
 
     def _reply(self, request: _Request, ids: list[int], stop_ids: tuple[int, ...]) -> ChatCompletion:
-        """The row's ids up to its first stop id (which counts as generated, as vLLM counts it) or its own cap."""
+        """The row's ids up to its first stop id (which counts as generated, as vLLM counts it) or its own cap; the stop
+        id is left out of the text."""
         end = next((i for i, token in enumerate(ids) if token in stop_ids), None)
         if end is not None and end < request.max_tokens:
-            ids, finish_reason = ids[: end + 1], "stop"
+            ids, text_ids, finish_reason = ids[: end + 1], ids[:end], "stop"
         else:
-            ids, finish_reason = ids[: request.max_tokens], FINISH_REASON_LENGTH
-        reasoning, content = split_reasoning(self.tokenizer.decode(ids, skip_special_tokens=True))
+            ids = text_ids = ids[: request.max_tokens]
+            finish_reason = FINISH_REASON_LENGTH
+        reasoning, content = split_reasoning(
+            self.tokenizer.decode(text_ids, skip_special_tokens=not request.keeps_special_tokens)
+        )
         content, tool_calls = parse_hermes_tool_calls(content, f"call-{request.digest[:12]}")
         if tool_calls and finish_reason == "stop":
             finish_reason = "tool_calls"

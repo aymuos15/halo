@@ -104,5 +104,14 @@ def test_destroying_instance_detaches_its_volumes(cloud):
     assert json.loads(cloud.run("describe vol-1"))["attached_to"] is None
 
 
+def test_apply_keeps_the_snapshot_taken_before_it_and_reports_in_past_tense(cloud):
+    created = cloud.run("snapshot vol-3").split()[1]
+    assert "snap" not in cloud.run("plan")
+    out = cloud.run("apply")
+    assert out.splitlines() == ["destroyed vol-3", "Apply complete: 1 change(s)."]
+    after = cloud.snapshot()
+    assert f"cloud:{created}" in after.objects and "h-old" in after.contents
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

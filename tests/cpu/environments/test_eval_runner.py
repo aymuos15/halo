@@ -203,6 +203,43 @@ async def test_an_extra_body_set_before_the_run_reaches_every_request(monkeypatc
     assert len(sent) == 2 and all(request["extra_body"]["provider"] == {"order": ["a"]} for request in sent)
 
 
+async def _sample_seeds(monkeypatch, num_samples: int, **kwargs) -> list[Any]:
+    """The seed each sample's one request sent, sorted (``None`` for none)."""
+    sent: list[Any] = []
+
+    async def _chat(client, **request):
+        sent.append(request["extra_body"].get("seed"))
+        return chat_reply("done")
+
+    monkeypatch.setattr(eval_runner, "chat_completion", _chat)
+    rollout = RolloutConfig(model_name="m", max_tokens=16)
+    await collect_results(
+        _tooled_env(),
+        [{"prompt": "task", "context": {}}],
+        object(),
+        rollout=rollout,
+        num_samples=num_samples,
+        **kwargs,
+    )
+    return sorted(sent, key=str)
+
+
+async def test_seeded_samples_of_one_prompt_send_distinct_seeds(monkeypatch):
+    """One seed for every sample would draw ``--num_samples`` copies of one sample from a seeded server."""
+    seeds = await _sample_seeds(monkeypatch, 4, seed=5)
+    assert 5 in seeds and len(set(seeds)) == 4
+    assert seeds == sorted((eval_runner.resolve_sample_seed(5, i) for i in range(4)), key=str)
+    assert await _sample_seeds(monkeypatch, 2) == [None, None]
+
+
+async def test_a_seed_in_the_extra_body_is_mixed_per_sample_and_refused_beside_the_flag(monkeypatch):
+    monkeypatch.setenv("HALO_EVAL_EXTRA_BODY", json.dumps({"seed": 5}))
+    seeds = await _sample_seeds(monkeypatch, 3)
+    assert seeds == sorted((eval_runner.resolve_sample_seed(5, i) for i in range(3)), key=str)
+    with pytest.raises(ValueError, match="seed beside"):
+        await _sample_seeds(monkeypatch, 1, seed=5)
+
+
 def _tooled_env(**kw) -> NativeToolUseEnvironment:
     registry = NativeToolRegistry()
     registry.register(NativeTool(name="echo", description="echo", parameters=[], handler=lambda **a: "ok"))

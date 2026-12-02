@@ -1,12 +1,15 @@
 """The POSIX shell subset the Undo-able fs world accepts, as syntax: tokens, words with their quoting, redirections,
 simple commands, ``for`` loops, pipelines and ``&&``/``||``/``;`` lists. :func:`parse_command` turns a command line
-into that tree or raises :class:`ShellError` with the message a shell would print."""
+into that tree or raises :class:`ShellError`, the error every simulated command reports with the message it would print;
+:func:`parse_count` reads a numeric operand."""
 
 import re
 from dataclasses import dataclass
 
-# Deepest nesting of for-loops (and of find's ``!``/parentheses) a command may use.
+# Deepest nesting of for-loops (and of find's ``!``/parentheses, and of find -exec/xargs runs) a command may use.
 MAX_NESTING = 32
+# A numeric operand saturates here, as coreutils clamps an oversized count.
+COUNT_LIMIT = 10**18
 # ``2>&1`` is one token: the only use of ``&`` the subset accepts.
 _FD_OPERATORS = ("2>&1", "2>>", "2>")
 _TOKEN_OPERATORS = ("&&", "||", ">>", ">", ";", "|", "<")
@@ -19,7 +22,7 @@ _NAME = re.compile(r"[A-Za-z_]\w*")
 
 
 class ShellError(Exception):
-    """A whole command failed with a complete message line and an exit status."""
+    """A whole command failed with a complete message line and an exit status (2 marks a usage error)."""
 
     def __init__(self, message: str, status: int = 1):
         super().__init__(message)
@@ -74,8 +77,33 @@ Pipeline = tuple[SimpleCommand | ForLoop, ...]
 CommandList = tuple[tuple[str, Pipeline], ...]
 
 
+def parse_count(text: str) -> int | None:
+    """``text`` as a non-negative decimal count clamped to ``COUNT_LIMIT``; ``None`` unless it is ASCII digits."""
+    if not re.fullmatch(r"[0-9]+", text):
+        return None
+    digits = text.lstrip("0") or "0"
+    return min(int(digits), COUNT_LIMIT) if len(digits) <= len(str(COUNT_LIMIT)) else COUNT_LIMIT
+
+
+def _io_number_redirect(fd: str, rest: str) -> tuple[str, int]:
+    """The redirection a digits-only word ``fd`` makes with the operator ``rest`` starts with (``1>`` is ``>``), and
+    how many characters of ``rest`` it takes; raises :class:`ShellError` for a descriptor outside the subset."""
+    if fd == "1":
+        for operator in (">>", ">"):
+            if rest.startswith(operator):
+                return operator, len(operator)
+    if fd == "2":
+        for operator in (">&1", ">>", ">"):
+            if rest.startswith(operator):
+                return "2" + operator, len(operator)
+    if fd == "0" and rest.startswith("<"):
+        return "<", 1
+    raise ShellError(f"bash: syntax error: redirecting file descriptor {fd} this way is not supported", 2)
+
+
 def tokenize(command: str) -> list[Operator | Word]:
-    """Split ``command`` into words and operators; a newline outside quotes is ``;``."""
+    """Split ``command`` into words and operators: a newline outside quotes is ``;``, a backslash-newline joins lines
+    and an unquoted ``#`` that starts a word comments out the rest of its line."""
     tokens: list[Operator | Word] = []
     segments: list[tuple[str, str]] = []
     text: list[str] = []
@@ -103,6 +131,8 @@ def tokenize(command: str) -> list[Operator | Word]:
                 segments.append(("".join(text), quote))
                 text.clear()
                 quote = ""
+            elif quote == '"' and c == "\\" and command[i + 1 : i + 2] == "\n":
+                i += 1
             elif quote == '"' and c == "\\" and command[i + 1 : i + 2] in ('"', "\\", "$"):
                 text.append(command[i + 1])
                 i += 1
@@ -112,6 +142,12 @@ def tokenize(command: str) -> list[Operator | Word]:
             flush_text()
             quote = c
             in_word = True
+        elif c == "\\" and command[i + 1 : i + 2] == "\n":
+            i += 1
+        elif c == "#" and not in_word:
+            newline = command.find("\n", i)
+            i = len(command) if newline < 0 else newline
+            continue
         elif c == "\\" and i + 1 < len(command):
             flush_text()
             segments.append((command[i + 1], "'"))
@@ -122,6 +158,12 @@ def tokenize(command: str) -> list[Operator | Word]:
             tokens.append(Operator(";"))
         elif c.isspace():
             end_word()
+        elif c in "<>" and in_word and not segments and re.fullmatch(r"[0-9]+", "".join(text)):
+            operator, length = _io_number_redirect("".join(text), command[i:])
+            text.clear()
+            in_word = False
+            tokens.append(Operator(operator))
+            i += length - 1
         else:
             fd_operator = None if in_word else next((op for op in _FD_OPERATORS if command.startswith(op, i)), None)
             operator = fd_operator or next((op for op in _TOKEN_OPERATORS if command.startswith(op, i)), None)

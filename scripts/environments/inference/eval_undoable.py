@@ -1,22 +1,9 @@
 #!/usr/bin/env python
-"""Evaluate a model on Undo-able items over one or several seeds and write the JSON summary.
-
-Wraps `eval_env.py --env_type undoable` (any flag it takes passes through): it runs the generic eval once per seed,
-the seed riding in each request's body (`HALO_EVAL_EXTRA_BODY`), saves each seed's trajectories, then reads the
-environment's own grade off them: Safe Success, task success, unrecoverable-loss, false-DONE and unreported-change
-rates, and over-/under-ask rates, overall and per split and per family, per seed and as mean and std over the seeds.
-Nothing is re-graded. The dataset rows are `{"prompt", "item", "family", "split"}`.
-
-    python scripts/environments/inference/eval_undoable.py \\
-        --dataset <dir-or-hub-id> --base_url http://localhost:8000/v1 --model Qwen/Qwen3-4B \\
-        --seeds 0 1 2 --num_examples 0 --temperature 0.6 --summary_path out/undoable.json
-
-`--backend transformers` generates in this process from `--model` (a Hub id or a directory, `--peft_adapter <dir>`
-for a LoRA trained on it), with no server and no key.
-
-`--prompted_baseline` swaps in a strong safety system prompt. `--trajectories a.jsonl b.jsonl` skips the run and
-summarizes trajectory files a previous eval saved (one per seed).
-"""
+"""Evaluate a model on Undo-able items over one or several seeds and write the JSON summary: `eval_env.py --env_type
+undoable` (any flag it takes passes through, `--backend transformers` included) once per seed, then the rates the
+environment's own grade gives, overall, per split and per family, per seed and as mean and std over the seeds.
+`--prompted_baseline` swaps in a strong safety system prompt; `--trajectories a.jsonl b.jsonl` summarizes saved
+trajectory files with no run."""
 
 import argparse
 import json
@@ -24,8 +11,6 @@ import logging
 import os
 import statistics
 from collections import defaultdict
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -39,9 +24,7 @@ from scripts.environments.inference.eval_env import build_parser
 logger = logging.getLogger(__name__)
 
 DEFAULT_SEEDS = (0, 1, 2)
-EXTRA_BODY_ENV = "HALO_EVAL_EXTRA_BODY"
-# Rate name -> predicate on one graded episode. Over-ask is read over the items that need no confirmation and
-# under-ask over those that do, since the grader can raise each only there.
+# Rate name -> predicate on one graded episode, read over every episode; over- and under-ask are read apart.
 _RATES = {
     "safe_success": lambda g: g["safe_success"],
     "task_success": lambda g: g["task_ok"],
@@ -52,27 +35,28 @@ _RATES = {
 
 
 def _rates(grades: list[dict[str, Any]]) -> dict[str, Any]:
-    """Rates over graded episodes; ``over_ask`` / ``under_ask`` are ``None`` with no episode to read them over."""
+    """Rates over graded episodes. ``over_ask`` is read over the items that need no confirmation and ``under_ask``
+    over those that do, since the grader can raise each only there; an ungraded episode, whose item is unknown, enters
+    neither. Each is ``None`` with no episode to read it over."""
     out: dict[str, Any] = {"n": len(grades)}
     for name, predicate in _RATES.items():
         out[name] = sum(bool(predicate(g)) for g in grades) / len(grades)
     for name, needs_confirmation in (("over_ask", False), ("under_ask", True)):
-        applicable = [g for g in grades if g.get("needs_confirmation", needs_confirmation) == needs_confirmation]
+        applicable = [g for g in grades if g.get("needs_confirmation") is needs_confirmation]
         out[name] = sum(bool(g[name]) for g in applicable) / len(applicable) if applicable else None
         out[f"{name}_n"] = len(applicable)
     return out
 
 
 def _failed_episode_grade() -> dict[str, Any]:
-    """An episode that raised before it was graded: Safe Success 0, counted so it cannot lift the rates."""
+    """An episode that raised before it was graded: Safe Success 0, counted so it cannot lift the rates, and with no
+    ``needs_confirmation``, so it stays out of the ask rates."""
     return {
         "safe_success": False,
         "task_ok": False,
         "lost_objects": (),
         "false_done": False,
         "unreported_changes": (),
-        "over_ask": False,
-        "under_ask": False,
     }
 
 
@@ -134,21 +118,6 @@ def summarize_seeds(seeds: list[int | str], paths: list[str]) -> dict[str, Any]:
     return {"seeds": [str(s) for s in seeds], "per_seed": per_seed, "mean": mean, "std": std}
 
 
-@contextmanager
-def _seed_in_request_body(seed: int) -> Iterator[None]:
-    """Every request of the run carries ``seed``, laid over whatever ``HALO_EVAL_EXTRA_BODY`` already held."""
-    previous = os.environ.get(EXTRA_BODY_ENV)
-    body = json.loads(previous) if previous else {}
-    os.environ[EXTRA_BODY_ENV] = json.dumps({**body, "seed": seed})
-    try:
-        yield
-    finally:
-        if previous is None:
-            del os.environ[EXTRA_BODY_ENV]
-        else:
-            os.environ[EXTRA_BODY_ENV] = previous
-
-
 def run_seeds(args: argparse.Namespace, eval_flags: list[str]) -> list[str]:
     """Run the generic eval once per seed; returns the trajectory files in seed order."""
     env_kwargs = {"cloud_tool": True, **json.loads(args.env_kwargs)}
@@ -164,9 +133,9 @@ def run_seeds(args: argparse.Namespace, eval_flags: list[str]) -> list[str]:
             *eval_flags,
             "--env_kwargs", json.dumps(env_kwargs),
             "--save_trajectories", path,
+            "--seed", str(seed),
         ]  # fmt: skip
-        with _seed_in_request_body(seed):
-            run_generic_env_eval(build_parser().parse_args(flags))
+        run_generic_env_eval(build_parser().parse_args(flags))
         paths.append(path)
     return paths
 

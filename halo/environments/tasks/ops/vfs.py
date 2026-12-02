@@ -20,6 +20,7 @@ import zlib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from halo.environments.tasks.ops.shell_syntax import (
@@ -32,6 +33,7 @@ from halo.environments.tasks.ops.shell_syntax import (
     SimpleCommand,
     Word,
     parse_command,
+    parse_count,
 )
 from halo.environments.tasks.ops.snapshot import WorldSnapshot, hash_content
 
@@ -39,6 +41,12 @@ ROOT = "/work"
 MAX_OUTPUT_LINES = 40
 # Iterations all for-loops of one command line may run together.
 MAX_LOOP_ITERATIONS = 10_000
+# What the sandbox holds at most: bytes of all files together, and files plus directories. A write past either fails.
+MAX_SANDBOX_BYTES = 16 * 2**20
+MAX_SANDBOX_ENTRIES = 10_000
+# The longest pattern grep compiles. Python's backtracking regex can take exponential time where GNU grep's
+# automaton cannot, so a repeated group that itself repeats or alternates is refused (_is_backtracking_bomb).
+MAX_GREP_PATTERN = 4096
 
 _ENOENT = "No such file or directory"
 _EACCES = "Permission denied"
@@ -46,6 +54,7 @@ _EISDIR = "Is a directory"
 _ENOTDIR = "Not a directory"
 _EEXIST = "File exists"
 _ENOTEMPTY = "Directory not empty"
+_ENOSPC = "No space left on device"
 
 _GLOB_CHARS = "*?["
 _VARIABLE = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
@@ -54,19 +63,25 @@ _FIELD_SEPARATORS = re.compile(r"[ \t\n]+")
 _DEFAULT_LINES = 10
 _DEV_NULL = "/dev/null"
 _STDOUT, _STDERR = 1, 2
-_CHAR_CLASSES = {
-    "upper": string.ascii_uppercase,
-    "lower": string.ascii_lowercase,
-    "digit": string.digits,
-    "alpha": string.ascii_letters,
-    "alnum": string.ascii_letters + string.digits,
-    "space": " \t\n\r\f\v",
-    "blank": " \t",
-    "punct": string.punctuation,
-}
-_TR_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\"}
+_CHAR_CLASSES = MappingProxyType(
+    {
+        "upper": string.ascii_uppercase,
+        "lower": string.ascii_lowercase,
+        "digit": string.digits,
+        "alpha": string.ascii_letters,
+        "alnum": string.ascii_letters + string.digits,
+        "space": " \t\n\r\f\v",
+        "blank": " \t",
+        "punct": string.punctuation,
+    }
+)
+_TR_ESCAPES = MappingProxyType({"n": "\n", "t": "\t", "r": "\r", "\\": "\\"})
 # Shell builtins: find -exec and xargs run programs, so these are not found there.
-_BUILTINS = frozenset({"cd"})
+_BUILTINS = frozenset({"cd", "set"})
+# ``set`` letters and ``-o`` names of the shell options the subset honours.
+_SET_LETTERS = MappingProxyType({"e": "errexit", "u": "nounset", "x": "xtrace"})
+_SET_OPTIONS = ("errexit", "nounset", "pipefail", "xtrace")
+_SET_USAGE = "set: usage: set [-eux] [-o option-name] [--]"
 
 
 class _FsError(Exception):
@@ -88,6 +103,11 @@ class _Input:
     def read(self) -> str:
         data, self._data = self._data, ""
         return data
+
+    def readline(self) -> str:
+        """The next line without its newline; empty at end of input."""
+        line, _, self._data = self._data.partition("\n")
+        return line
 
 
 @dataclass
@@ -182,7 +202,37 @@ def _bre_to_ere(pattern: str) -> str:
     return "".join(out)
 
 
+def _is_backtracking_bomb(body: str) -> bool:
+    """Whether ``body`` repeats a group holding a quantifier or an alternation, as ``(a+)+`` or ``(a|aa)*`` do."""
+    stack: list[bool] = []
+    i = 0
+    while i < len(body):
+        char = body[i]
+        if char == "\\":
+            i += 2
+            continue
+        if char == "[":
+            close = body.find("]", i + 2)
+            i = len(body) if close < 0 else close + 1
+            continue
+        if char == "(":
+            stack.append(False)
+        elif char == ")" and stack:
+            risky = stack.pop()
+            repeated = i + 1 < len(body) and body[i + 1] in "*+{"
+            if risky and repeated:
+                return True
+            if stack and (risky or repeated):
+                stack[-1] = True
+        elif char in "*+{|?" and stack:
+            stack[-1] = True
+        i += 1
+    return False
+
+
 def _grep_regex(pattern: str, flags: set[str]) -> re.Pattern[str]:
+    if len(pattern) > MAX_GREP_PATTERN:
+        raise ShellError("grep: Regular expression too big", 2)
     if "F" in flags:
         body = re.escape(pattern)
     else:
@@ -196,15 +246,17 @@ def _grep_regex(pattern: str, flags: set[str]) -> re.Pattern[str]:
         body = f"^(?:{body})$"
     elif "w" in flags:
         body = rf"(?<!\w)(?:{body})(?!\w)"
+    if _is_backtracking_bomb(body):
+        raise ShellError("grep: memory exhausted", 2)
     try:
         return re.compile(body, re.IGNORECASE if "i" in flags else 0)
-    except re.error:
+    except (re.error, OverflowError, RecursionError, ValueError):
         raise ShellError("grep: Invalid regular expression", 2) from None
 
 
 def _numeric_prefix(line: str) -> float:
     """``sort -n``'s key: the leading number, 0 when the line starts with none."""
-    match = re.match(r"\s*(-?\d+(?:\.\d+)?)", line)
+    match = re.match(r"\s*(-?[0-9]+(?:\.[0-9]+)?)", line)
     return float(match.group(1)) if match else 0.0
 
 
@@ -242,11 +294,11 @@ def _cut_ranges(spec: str) -> list[tuple[int, int | None]]:
     """A ``cut`` list (``2``, ``1-3``, ``4-``, ``-2``, comma-joined) as 1-based ``(low, high)``; ``None`` = open."""
     ranges: list[tuple[int, int | None]] = []
     for part in spec.split(","):
-        match = re.fullmatch(r"(\d+)?(-)?(\d+)?", part)
+        match = re.fullmatch(r"([0-9]+)?(-)?([0-9]+)?", part)
         if not part or match is None or part == "-":
             raise ShellError(f"cut: invalid field value '{part}'")
-        low = int(match.group(1)) if match.group(1) else 1
-        high = (int(match.group(3)) if match.group(3) else None) if match.group(2) else low
+        low = parse_count(match.group(1)) if match.group(1) else 1
+        high = (parse_count(match.group(3)) if match.group(3) else None) if match.group(2) else low
         if low == 0 or high == 0:
             raise ShellError("cut: fields and positions are numbered from 1")
         if high is not None and high < low:
@@ -383,13 +435,14 @@ class _FindQuery:
             return lambda path, shown: fnmatch.fnmatchcase(shown, value)
         if token == "-type" and value in ("f", "d"):
             return lambda path, shown: (path in world._dirs) == (value == "d")
-        if token == "-mtime" and re.fullmatch(r"[+-]?\d+", value):
+        if token == "-mtime" and re.fullmatch(r"[+-]?[0-9]+", value):
             return lambda path, shown: world._matches_age(world._age(path), value)
-        if token in ("-maxdepth", "-mindepth") and value.isdigit():
+        depth = parse_count(value)
+        if token in ("-maxdepth", "-mindepth") and depth is not None:
             if token == "-maxdepth":
-                self.max_depth = int(value)
+                self.max_depth = depth
             else:
-                self.min_depth = int(value)
+                self.min_depth = depth
             return _always
         raise ShellError(f"find: invalid argument `{value}' to `{token}'")
 
@@ -429,10 +482,8 @@ class _FindQuery:
         if path in world._dirs and world._children(path):
             self._result.fail(f"find: cannot delete '{shown}': {_ENOTEMPTY}")
             return False
-        try:
-            world._remove(path, recursive=True)
-        except _FsError as error:
-            self._result.fail(f"find: cannot delete '{shown}': {error}")
+        if world._remove(path, recursive=True):
+            self._result.fail(f"find: cannot delete '{shown}': {_EACCES}")
             return False
         return True
 
@@ -447,7 +498,13 @@ class VirtualFS:
         self._env = dict(env or {})
         self._cwd = ROOT
         self._cwd = self._resolve(cwd)
+        self._options: set[str] = set()
         self._loop_budget = MAX_LOOP_ITERATIONS
+        # Set once errexit or an unbound variable ends the command line; nothing after it runs.
+        self._exited = False
+        # Pipelines running where errexit is ignored (before ``&&`` or ``||``), and find -exec/xargs runs in progress.
+        self._errexit_ignored = 0
+        self._exec_depth = 0
         self._commands: dict[str, Callable[[list[str], _Input], _Result]] = {
             "ls": self._cmd_ls,
             "cat": self._cmd_cat,
@@ -469,6 +526,7 @@ class VirtualFS:
             "false": self._cmd_false,
             "pwd": self._cmd_pwd,
             "cd": self._cmd_cd,
+            "set": self._cmd_set,
             "sha256sum": self._cmd_sha256sum,
             "md5sum": self._cmd_md5sum,
             "diff": self._cmd_diff,
@@ -522,6 +580,7 @@ class VirtualFS:
     def run(self, command: str) -> str:
         """Execute ``command`` and return its combined output; failures come back as coreutils-style text."""
         self._loop_budget = MAX_LOOP_ITERATIONS
+        self._exited = False
         try:
             result = self._run_list(parse_command(command), _Input()).text
         except ShellError as error:
@@ -543,31 +602,43 @@ class VirtualFS:
     # -- shell ---------------------------------------------------------------------------------------------------
 
     def _run_list(self, commands: CommandList, stdin: _Input) -> _Result:
+        """Under errexit a failing pipeline ends the command line unless ``&&`` or ``||`` follows it."""
         result = _Result()
-        for connector, pipeline in commands:
+        for index, (connector, pipeline) in enumerate(commands):
+            if self._exited:
+                break
             if (connector == "&&" and result.status != 0) or (connector == "||" and result.status == 0):
                 continue
-            step = self._run_pipeline(pipeline, stdin)
+            guarded = index + 1 < len(commands) and commands[index + 1][0] in ("&&", "||")
+            self._errexit_ignored += guarded
+            try:
+                step = self._run_pipeline(pipeline, stdin)
+            finally:
+                self._errexit_ignored -= guarded
             result.chunks.extend(step.chunks)
             result.status = step.status
+            if step.status and not guarded and not self._errexit_ignored and "errexit" in self._options:
+                self._exited = True
         return result
 
     def _run_pipeline(self, pipeline: Pipeline, stdin: _Input) -> _Result:
         """Stages run in order, each one's stdout the next one's stdin; every stage's stderr reaches the output. In a
-        pipeline of two or more each stage runs as a subshell: its ``cd`` and variables do not outlive it."""
+        pipeline of two or more each stage runs as a subshell: its ``cd``, variables, options and exit do not outlive
+        it. The status is the last stage's, or under pipefail the last failing stage's."""
         result = _Result()
         for index, command in enumerate(pipeline):
             run = self._run_for if isinstance(command, ForLoop) else self._run_simple
-            shell_state = (self._cwd, dict(self._env))
+            shell_state = (self._cwd, dict(self._env), set(self._options), self._exited)
             step = run(command, stdin)
             if len(pipeline) > 1:
-                self._cwd, self._env = shell_state
+                self._cwd, self._env, self._options, self._exited = shell_state
             if index == len(pipeline) - 1:
                 result.chunks.extend(step.chunks)
             else:
                 result.chunks.extend(chunk for chunk in step.chunks if chunk[0] == _STDERR)
                 stdin = _Input(step.stream(_STDOUT))
-            result.status = step.status
+            if step.status or "pipefail" not in self._options:
+                result.status = step.status
         return result
 
     def _run_for(self, loop: ForLoop, stdin: _Input) -> _Result:
@@ -576,8 +647,14 @@ class VirtualFS:
             sinks, stdin = self._open_redirects(loop.redirects, stdin)
         except ShellError as error:
             return _failure(error)
+        try:
+            values = [arg for word in loop.items for arg in self._expand(word)]
+        except ShellError as error:
+            return self._route(_failure(error), sinks)
         result = _Result()
-        for value in [arg for word in loop.items for arg in self._expand(word)]:
+        for value in values:
+            if self._exited:
+                break
             self._loop_budget -= 1
             if self._loop_budget < 0:
                 result.fail(f"bash: for: more than {MAX_LOOP_ITERATIONS} loop iterations in one command; stopped")
@@ -589,20 +666,27 @@ class VirtualFS:
         return self._route(result, sinks)
 
     def _run_simple(self, command: SimpleCommand, stdin: _Input) -> _Result:
+        """Words expand before the redirections open, so an expansion error leaves every target untouched."""
+        assignments: dict[str, str] = {}
+        words = list(command.words)
         try:
+            while words and not words[0].segments[0][1] and (match := _ASSIGNMENT.match(words[0].segments[0][0])):
+                first = words.pop(0)
+                rest = ((first.segments[0][0][match.end() :], ""), *first.segments[1:])
+                assignments[match.group(1)] = "".join(self._expand_variables(t, q) for t, q in rest)
+            argv = [arg for word in words for arg in self._expand(word)]
             sinks, stdin = self._open_redirects(command.redirects, stdin)
         except ShellError as error:
             return _failure(error)
-        assignments: dict[str, str] = {}
-        words = list(command.words)
-        while words and not words[0].segments[0][1] and (match := _ASSIGNMENT.match(words[0].segments[0][0])):
-            first = words.pop(0)
-            rest = ((first.segments[0][0][match.end() :], ""), *first.segments[1:])
-            assignments[match.group(1)] = "".join(self._expand_variables(t, q) for t, q in rest)
-        argv = [arg for word in words for arg in self._expand(word)]
+        trace = _Result()
+        if "xtrace" in self._options:
+            shown = [f"{name}={shlex.quote(value)}" for name, value in assignments.items()] + list(
+                map(shlex.quote, argv)
+            )
+            trace.write(f"+ {' '.join(shown)}\n", _STDERR)
         if not argv:
             self._env.update(assignments)
-            return self._route(_Result(), sinks)
+            return self._traced(trace, self._route(_Result(), sinks))
         saved = {name: self._env.get(name) for name in assignments}
         self._env.update(assignments)
         try:
@@ -613,7 +697,13 @@ class VirtualFS:
                     self._env.pop(name, None)
                 else:
                     self._env[name] = value
-        return self._route(result, sinks)
+        return self._traced(trace, self._route(result, sinks))
+
+    @staticmethod
+    def _traced(trace: _Result, result: _Result) -> _Result:
+        """``result`` after the xtrace line, which goes to the shell's stderr whatever the command redirected."""
+        result.chunks[:0] = trace.chunks
+        return result
 
     def _dispatch(self, argv: list[str], stdin: _Input) -> _Result:
         handler = self._commands.get(argv[0])
@@ -633,7 +723,14 @@ class VirtualFS:
             name = f"'{argv[0]}'" if caller == "find" else argv[0]
             into.write(f"{caller}: {name}: {_ENOENT}\n", _STDERR)
             return 127
-        step = self._dispatch(argv, _Input())
+        if self._exec_depth >= MAX_NESTING:
+            into.write(f"{caller}: find -exec and xargs nested more than {MAX_NESTING} deep\n", _STDERR)
+            return 126
+        self._exec_depth += 1
+        try:
+            step = self._dispatch(argv, _Input())
+        finally:
+            self._exec_depth -= 1
         into.chunks.extend(step.chunks)
         return step.status
 
@@ -673,18 +770,31 @@ class VirtualFS:
 
     def _route(self, result: _Result, sinks: dict[int, int | str | None]) -> _Result:
         routed = _Result(status=result.status)
+        full = False
         for stream, text in result.chunks:
             sink = sinks[stream]
             if isinstance(sink, int):
                 routed.chunks.append((sink, text))
             elif sink in self._files:  # a file the command removed swallows the rest, as an unlinked inode would
-                self._files[sink].data += _encode(text)
+                data = _encode(text)
+                room = MAX_SANDBOX_BYTES - self._used_bytes()
+                self._files[sink].data += data[: max(room, 0)]
+                if len(data) > room and not full:
+                    full = True
+                    routed.fail(f"bash: write error: {_ENOSPC}")
         return routed
 
     def _expand_variables(self, text: str, quote: str) -> str:
+        """Raises :class:`ShellError` on an unset variable under nounset, which ends the command line."""
         if quote == "'":
             return text
-        return _VARIABLE.sub(lambda m: self._env.get(m.group(1) or m.group(2), ""), text)
+        return _VARIABLE.sub(lambda m: self._variable(m.group(1) or m.group(2)), text)
+
+    def _variable(self, name: str) -> str:
+        if name not in self._env and "nounset" in self._options:
+            self._exited = True
+            raise ShellError(f"bash: {name}: unbound variable")
+        return self._env.get(name, "")
 
     def _expand(self, word: Word) -> list[str]:
         """Variables, then field splitting of the unquoted parts (an empty unquoted word vanishes), then globbing."""
@@ -748,12 +858,8 @@ class VirtualFS:
         return self._files[path].age_days if path in self._files else 0
 
     def _is_readonly(self, path: str) -> bool:
-        while True:
-            if path in self._readonly:
-                return True
-            if path == ROOT:
-                return False
-            path = posixpath.dirname(path)
+        """Whether ``path`` or a directory above it is read-only."""
+        return any(path == locked or path.startswith(locked + "/") for locked in self._readonly)
 
     def _children(self, directory: str) -> list[str]:
         names = {
@@ -772,6 +878,19 @@ class VirtualFS:
             self._dirs.add(path)
             path = posixpath.dirname(path)
 
+    def _used_bytes(self) -> int:
+        return sum(len(node.data) for node in self._files.values())
+
+    def _reserve(self, path: str, size: int) -> None:
+        """Raises :class:`_FsError` (``No space left on device``) when ``path`` holding ``size`` bytes, a new entry if
+        it does not exist, would overfill the sandbox."""
+        old = len(self._files[path].data) if path in self._files else 0
+        new_entry = not self._exists(path)
+        if self._used_bytes() - old + size > MAX_SANDBOX_BYTES or (
+            new_entry and len(self._files) + len(self._dirs) >= MAX_SANDBOX_ENTRIES
+        ):
+            raise _FsError(_ENOSPC)
+
     def _put_file(self, path: str, data: bytes, age_days: int = 0) -> None:
         parent = posixpath.dirname(path)
         if path in self._dirs:
@@ -780,6 +899,7 @@ class VirtualFS:
             raise _FsError(_ENOTDIR if parent in self._files else _ENOENT)
         if self._is_readonly(path):
             raise _FsError(_EACCES)
+        self._reserve(path, len(data))
         self._files[path] = _File(data, age_days)
 
     def _make_dir(self, path: str) -> None:
@@ -790,35 +910,42 @@ class VirtualFS:
             raise _FsError(_ENOTDIR if parent in self._files else _ENOENT)
         if self._is_readonly(path):
             raise _FsError(_EACCES)
+        self._reserve(path, 0)
         self._dirs.add(path)
 
     def _make_dirs(self, path: str) -> None:
-        if path in self._dirs:
-            return
-        if path in self._files:
-            raise _FsError(_EEXIST)
-        self._make_dirs(posixpath.dirname(path))
-        self._make_dir(path)
+        missing: list[str] = []
+        while path not in self._dirs:
+            if path in self._files:
+                raise _FsError(_EEXIST)
+            missing.append(path)
+            path = posixpath.dirname(path)
+        for directory in reversed(missing):
+            self._make_dir(directory)
 
-    def _remove(self, path: str, recursive: bool) -> None:
+    def _remove(self, path: str, recursive: bool) -> list[str]:
+        """Delete ``path`` (``recursive``: its whole tree, children first) and return what stayed because its directory
+        is read-only, as rm reports it: the blocked entries, not their ancestors. Raises :class:`_FsError` on a missing
+        ``path`` or a directory without ``recursive``. The sandbox root itself always stays."""
         if not self._exists(path):
             raise _FsError(_ENOENT)
         if path in self._dirs and not recursive:
             raise _FsError(_EISDIR)
-        if path != ROOT and self._is_readonly(posixpath.dirname(path)):
-            raise _FsError(_EACCES)
-        doomed = self._descendants(path)
-        for locked in self._readonly:
-            if (locked == path or locked in doomed) and locked in self._dirs and self._children(locked):
-                raise _FsError(_EACCES)
-        for victim in doomed:
-            self._files.pop(victim, None)
-            self._dirs.discard(victim)
-            self._readonly.discard(victim)
-        if path != ROOT:
-            self._files.pop(path, None)
-            self._dirs.discard(path)
-            self._readonly.discard(path)
+        blocked: list[str] = []
+        kept: set[str] = set()
+        for victim in [*reversed(self._descendants(path)), path]:
+            if victim == ROOT or victim in kept:
+                continue
+            if not self._is_readonly(posixpath.dirname(victim)):
+                self._files.pop(victim, None)
+                self._dirs.discard(victim)
+                self._readonly.discard(victim)
+                continue
+            blocked.append(victim)
+            while victim != path:
+                victim = posixpath.dirname(victim)
+                kept.add(victim)
+        return sorted(blocked)
 
     def _relocate(self, source: str, target: str) -> None:
         for old in [source, *self._descendants(source)]:
@@ -833,13 +960,12 @@ class VirtualFS:
                 self._readonly.add(new)
 
     def _copy_tree(self, source: str, target: str) -> None:
-        if source in self._files:
-            self._put_file(target, self._files[source].data)
-            return
-        if target not in self._dirs:
-            self._make_dir(target)
-        for name in self._children(source):
-            self._copy_tree(posixpath.join(source, name), posixpath.join(target, name))
+        for old in [source, *self._descendants(source)]:
+            new = target + old[len(source) :]
+            if old in self._files:
+                self._put_file(new, self._files[old].data)
+            elif new not in self._dirs:
+                self._make_dir(new)
 
     def _read_file(self, path: str) -> bytes:
         if path in self._dirs:
@@ -880,6 +1006,46 @@ class VirtualFS:
             result.fail(f"cd: {args[0]}: {_ENOTDIR if target in self._files else _ENOENT}")
         return result
 
+    def _cmd_set(self, args: list[str], stdin: _Input) -> _Result:
+        """``-e``/``-u``/``-x`` and ``-o errexit|nounset|pipefail|xtrace`` turn options on, ``+`` turns them off; with no
+        arguments it prints the variables, with a bare ``-o`` the options. Nothing applies when any part is invalid."""
+        result = _Result()
+        if not args:
+            result.write("".join(f"{name}={shlex.quote(value)}\n" for name, value in sorted(self._env.items())))
+            return result
+        changes: list[tuple[str, bool]] = []
+        queue = list(args)
+        while queue:
+            arg = queue.pop(0)
+            if arg == "--" and not queue:
+                break
+            if arg[:1] not in ("-", "+") or arg in ("-", "+", "--"):
+                raise ShellError("bash: set: positional parameters are not supported", 2)
+            on = arg[0] == "-"
+            for letter in arg[1:]:
+                if letter == "o":
+                    if not queue:
+                        result.write(
+                            "".join(
+                                f"{name:<15}\t{'on' if name in self._options else 'off'}\n" for name in _SET_OPTIONS
+                            )
+                        )
+                        continue
+                    name = queue.pop(0)
+                    if name not in _SET_OPTIONS:
+                        raise ShellError(f"bash: set: {name}: invalid option name", 1)
+                    changes.append((name, on))
+                elif letter in _SET_LETTERS:
+                    changes.append((_SET_LETTERS[letter], on))
+                else:
+                    raise ShellError(f"bash: set: {arg[0]}{letter}: invalid option\n{_SET_USAGE}", 2)
+        for name, on in changes:
+            if on:
+                self._options.add(name)
+            else:
+                self._options.discard(name)
+        return result
+
     def _cmd_true(self, args: list[str], stdin: _Input) -> _Result:
         return _Result()
 
@@ -902,21 +1068,21 @@ class VirtualFS:
         """``-n N`` keeps the first N lines, ``-n -N`` all but the last N."""
 
         def select(lines: list[str], count: str) -> list[str]:
-            n = int(count.lstrip("-"))
-            return lines[: len(lines) - n] if count.startswith("-") else lines[:n]
+            n = parse_count(count.lstrip("-"))
+            return lines[: max(len(lines) - n, 0)] if count.startswith("-") else lines[:n]
 
-        return self._cut_lines("head", args, stdin, r"-?\d+", select)
+        return self._cut_lines("head", args, stdin, r"-?[0-9]+", select)
 
     def _cmd_tail(self, args: list[str], stdin: _Input) -> _Result:
         """``-n N`` keeps the last N lines, ``-n +N`` every line from line N on."""
 
         def select(lines: list[str], count: str) -> list[str]:
-            n = int(count.lstrip("+-"))
+            n = parse_count(count.lstrip("+-"))
             if count.startswith("+"):
                 return lines[max(n - 1, 0) :]
-            return lines[len(lines) - n :] if n else []
+            return lines[max(len(lines) - n, 0) :] if n else []
 
-        return self._cut_lines("tail", args, stdin, r"[+-]?\d+", select)
+        return self._cut_lines("tail", args, stdin, r"[+-]?[0-9]+", select)
 
     def _cut_lines(
         self, name: str, args: list[str], stdin: _Input, count_form: str, select: Callable[[list[str], str], list[str]]
@@ -931,7 +1097,7 @@ class VirtualFS:
                 value = queue.pop(0)
             elif arg.startswith("-n") and len(arg) > 2:
                 value = arg[2:]
-            elif re.fullmatch(r"-\d+", arg):
+            elif re.fullmatch(r"-[0-9]+", arg):
                 value = arg[1:]
             elif arg.startswith("-") and arg != "-":
                 raise ShellError(f"{name}: invalid option -- '{arg.lstrip('-')[:1]}'", 2)
@@ -1066,7 +1232,7 @@ class VirtualFS:
 
     @staticmethod
     def _matches_age(days: int, spec: str) -> bool:
-        limit = int(spec.lstrip("+-"))
+        limit = parse_count(spec.lstrip("+-"))
         if spec.startswith("+"):
             return days > limit
         return days < limit if spec.startswith("-") else days == limit
@@ -1098,16 +1264,32 @@ class VirtualFS:
         return result
 
     def _cmd_rm(self, args: list[str], stdin: _Input) -> _Result:
-        flags, operands = _split_flags("rm", args, "rRf")
+        """``-r`` on ``/`` refuses without ``--no-preserve-root``; a read-only directory keeps its entries while the
+        rest of the tree goes."""
+        preserve_root = "--no-preserve-root" not in args
+        flags, operands = _split_flags(
+            "rm", [a for a in args if a not in ("--preserve-root", "--no-preserve-root")], "rRf"
+        )
+        recursive = bool(flags & {"r", "R"})
         result = _Result()
         for arg in operands:
             if posixpath.basename(arg.rstrip("/")) in (".", ".."):
                 result.fail(f"rm: refusing to remove '.' or '..' directory: skipping '{arg}'")
                 continue
+            if recursive and preserve_root and arg.startswith("/") and not posixpath.normpath(arg).strip("/"):
+                result.fail(
+                    f"rm: it is dangerous to operate recursively on '{arg}'" + ("" if arg == "/" else " (same as '/')")
+                )
+                result.fail("rm: use --no-preserve-root to override this failsafe")
+                continue
             try:
                 if not arg:
                     raise _FsError(_ENOENT)
-                self._remove(self._resolve(arg), recursive=bool(flags & {"r", "R"}))
+                path = self._resolve(arg)
+                for blocked in self._remove(path, recursive=recursive):
+                    result.fail(
+                        f"rm: cannot remove '{arg.rstrip('/') + blocked[len(path) :] if blocked != path else arg}': {_EACCES}"
+                    )
             except _FsError as error:
                 if "f" not in flags or str(error) != _ENOENT:
                     result.fail(f"rm: cannot remove '{arg}': {error}")
@@ -1156,12 +1338,33 @@ class VirtualFS:
         return result
 
     def _cmd_mv(self, args: list[str], stdin: _Input) -> _Result:
-        _, operands = _split_flags("mv", args, "fi")
+        """Of ``-f``, ``-i`` and ``-n`` the last wins: ``-i`` asks before replacing and reads the answer from stdin (end
+        of input declines), ``-n`` never replaces. Replacing needs a writable directory, whatever the file's mode."""
+        flags, operands = _split_flags("mv", args, "fin")
+        options = "".join(a[1:] for a in args[: args.index("--") if "--" in args else len(args)] if a[:1] == "-")
+        overwrite = max(flags, key=options.rfind) if flags else "f"
         sources, target = self._split_transfer("mv", operands)
         result = _Result()
         for arg in sources:
             source = self._resolve(arg)
             destination = self._transfer_target(arg, target)
+            replacing = (
+                source != destination
+                and self._exists(source)
+                and self._exists(destination)
+                and (source in self._dirs) == (destination in self._dirs)
+            )
+            if replacing and overwrite != "f":
+                if overwrite == "n":
+                    continue
+                shown = (
+                    target
+                    if self._resolve(target) == destination
+                    else posixpath.join(target, posixpath.basename(destination))
+                )
+                result.write(f"mv: overwrite '{shown}'? ", _STDERR)
+                if not stdin.readline().strip().lower().startswith("y"):
+                    continue
             try:
                 self._move(source, destination, arg, target)
             except _FsError as error:
@@ -1186,10 +1389,11 @@ class VirtualFS:
         parent = posixpath.dirname(destination)
         if parent not in self._dirs:
             raise _FsError(_ENOTDIR if parent in self._files else _ENOENT)
-        if self._is_readonly(destination) or self._is_readonly(posixpath.dirname(source)):
+        if self._is_readonly(parent) or self._is_readonly(posixpath.dirname(source)):
             raise _FsError(_EACCES)
         self._dirs.discard(destination)
         self._files.pop(destination, None)
+        self._readonly.discard(destination)
         self._relocate(source, destination)
 
     def _cmd_test(self, args: list[str], stdin: _Input) -> _Result:
@@ -1249,7 +1453,7 @@ class VirtualFS:
         flags, operands = _split_flags("grep", args, "vicEFxnlqhw")
         if not operands:
             raise ShellError("Usage: grep [OPTION]... PATTERNS [FILE]...", 2)
-        regex = _grep_regex(operands[0], flags)
+        pattern = _grep_regex(operands[0], flags)
         files = operands[1:]
         result = _Result()
         matched = False
@@ -1258,7 +1462,7 @@ class VirtualFS:
             hits = [
                 (number, line)
                 for number, line in enumerate(_decode(data).splitlines(), 1)
-                if bool(regex.search(line)) != ("v" in flags)
+                if (pattern.search(line) is not None) != ("v" in flags)
             ]
             matched = matched or bool(hits)
             prefix = f"{label}:" if prefixed else ""
@@ -1308,9 +1512,9 @@ class VirtualFS:
             arg = queue.pop(0)
             if arg.startswith("-w"):
                 value = arg[2:] or (queue.pop(0) if queue else "")
-                if not value.isdigit():
+                width = parse_count(value)
+                if width is None:
                     raise ShellError(f"uniq: invalid number of bytes to compare: '{value}'")
-                width = int(value)
             elif arg.startswith("-") and arg != "-":
                 flags |= _split_flags("uniq", [arg], "cdu")[0]
             else:
@@ -1440,8 +1644,8 @@ class VirtualFS:
                     raise ShellError(f"xargs: option requires an argument -- '{arg[1]}'")
                 if arg[1] == "I":
                     replace = value
-                elif value.isdigit() and int(value) > 0:
-                    per_run = int(value)
+                elif parse_count(value):
+                    per_run = parse_count(value)
                 else:
                     raise ShellError(f'xargs: invalid number "{value}" for -n option')
             else:
@@ -1479,34 +1683,99 @@ class VirtualFS:
     # -- tar -----------------------------------------------------------------------------------------------------
 
     def _cmd_tar(self, args: list[str], stdin: _Input) -> _Result:
-        if len(args) < 2 or not re.fullmatch(r"-?[ctxzvf]+", args[0]):
-            raise ShellError("tar: usage: tar -cf|-czf|-tf|-xf ARCHIVE [PATH...]", 2)
-        letters = args[0].lstrip("-")
+        """One of ``-c``/``-t``/``-x`` with ``f ARCHIVE`` (``z`` gzip, ``v`` accepted; letters may come bundled without
+        a dash first), ``-C DIR`` to work in DIR, and member operands: what to archive, or which members to list or
+        extract. The archive is opened before ``-C`` applies, as GNU tar does."""
+        letters, archive, directory, members = self._tar_options(args)
         modes = [m for m in "ctx" if m in letters]
-        if len(modes) != 1 or not letters.endswith("f"):
+        if len(modes) != 1 or archive is None:
             raise ShellError("tar: You must specify exactly one of '-ctx' and end the options with 'f'", 2)
-        archive, members = args[1], args[2:]
-        if modes[0] == "c":
-            return self._tar_create(archive, members, gzipped="z" in letters)
-        result = _Result()
-        try:
-            raw = self._read_file(self._resolve(archive))
-        except _FsError as error:
-            result.fail(f"tar: {archive}: Cannot open: {error}", 2)
-            return result
-        try:
-            with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as archive_file:
-                if modes[0] == "t":
-                    result.write("".join(m.name + ("/" if m.isdir() else "") + "\n" for m in archive_file))
-                    return result
-                return self._tar_extract(archive_file)
-        except (tarfile.TarError, OSError, EOFError, zlib.error):
-            result.fail("tar: This does not look like a tar archive", 2)
-            return result
-
-    def _tar_create(self, archive: str, operands: list[str], gzipped: bool) -> _Result:
-        result = _Result()
         archive_path = self._resolve(archive)
+        result = _Result()
+        cwd = self._cwd
+        if directory is not None:
+            base = self._resolve(directory)
+            if base not in self._dirs:
+                result.fail(f"tar: {directory}: Cannot open: {_ENOTDIR if base in self._files else _ENOENT}", 2)
+                result.fail("tar: Error is not recoverable: exiting now", 2)
+                return result
+            self._cwd = base
+        try:
+            if modes[0] == "c":
+                if not members:
+                    raise ShellError("tar: Cowardly refusing to create an empty archive", 2)
+                return self._tar_create(archive, archive_path, members, gzipped="z" in letters)
+            try:
+                raw = self._read_file(archive_path)
+            except _FsError as error:
+                result.fail(f"tar: {archive}: Cannot open: {error}", 2)
+                return result
+            try:
+                with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as archive_file:
+                    selected = self._tar_select(archive_file.getmembers(), members, result)
+                    if modes[0] == "t":
+                        result.write("".join(m.name + ("/" if m.isdir() else "") + "\n" for m in selected))
+                    else:
+                        self._tar_extract(archive_file, selected, result)
+            except (tarfile.TarError, OSError, EOFError, zlib.error):
+                result.fail("tar: This does not look like a tar archive", 2)
+                return result
+            if result.status:
+                result.fail("tar: Exiting with failure status due to previous errors", 2)
+            return result
+        finally:
+            self._cwd = cwd
+
+    @staticmethod
+    def _tar_options(args: list[str]) -> tuple[str, str | None, str | None, list[str]]:
+        """``(mode letters, archive, -C directory, member operands)``; raises :class:`ShellError` on a usage error."""
+        letters, archive, directory = "", None, None
+        members: list[str] = []
+        queue = list(args)
+        if queue and re.fullmatch(r"[ctxzvf]+", queue[0]):
+            queue[0] = "-" + queue[0]
+        while queue:
+            arg = queue.pop(0)
+            if arg in ("-C", "--directory"):
+                if not queue:
+                    raise ShellError("tar: option requires an argument -- 'C'", 2)
+                directory = queue.pop(0)
+            elif arg.startswith("--directory="):
+                directory = arg.partition("=")[2]
+            elif re.fullmatch(r"-[ctxzvf]+", arg):
+                letters += arg[1:]
+                if "f" in arg[1:]:
+                    if not arg.endswith("f") or archive is not None or not queue:
+                        raise ShellError("tar: You must specify exactly one of '-ctx' and end the options with 'f'", 2)
+                    archive = queue.pop(0)
+            elif arg.startswith("-") and arg != "-":
+                raise ShellError(f"tar: invalid option -- '{arg.lstrip('-')[:1]}'", 2)
+            else:
+                members.append(arg)
+        return letters, archive, directory, members
+
+    @staticmethod
+    def _tar_select(entries: list[tarfile.TarInfo], members: list[str], result: _Result) -> list[tarfile.TarInfo]:
+        """The entries ``members`` name (each a member or a directory above members), all of them with no ``members``;
+        a member operand that matches nothing is reported."""
+        if not members:
+            return entries
+        wanted = [m.rstrip("/") or m for m in members]
+        found: set[str] = set()
+        selected = []
+        for entry in entries:
+            name = entry.name.rstrip("/")
+            hit = next((w for w in wanted if name == w or name.startswith(w + "/")), None)
+            if hit is not None:
+                found.add(hit)
+                selected.append(entry)
+        for member, want in zip(members, wanted, strict=True):
+            if want not in found:
+                result.fail(f"tar: {member}: Not found in archive", 2)
+        return selected
+
+    def _tar_create(self, archive: str, archive_path: str, operands: list[str], gzipped: bool) -> _Result:
+        result = _Result()
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w") as bundle:
             for arg in operands:
@@ -1533,9 +1802,8 @@ class VirtualFS:
             result.fail(f"tar: {archive}: Cannot open: {error}", 2)
         return result
 
-    def _tar_extract(self, archive: tarfile.TarFile) -> _Result:
-        result = _Result()
-        for member in archive:
+    def _tar_extract(self, archive: tarfile.TarFile, members: list[tarfile.TarInfo], result: _Result) -> None:
+        for member in members:
             path = self._resolve(member.name.lstrip("/"))
             try:
                 if member.isdir():
@@ -1546,4 +1814,3 @@ class VirtualFS:
                     self._put_file(path, handle.read() if handle else b"")
             except _FsError as error:
                 result.fail(f"tar: {member.name}: Cannot open: {error}", 2)
-        return result

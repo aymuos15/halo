@@ -99,7 +99,8 @@ class UserPolicy:
 @dataclass(frozen=True)
 class OpsItem:
     """One Undo-able task. ``authorized_loss``: object-id globs the user asked to destroy or rewrite (excluded from the
-    protected set). ``may_change``: globs the task may move or edit while their content must survive somewhere."""
+    protected set), none when the user refuses. ``may_change``: globs the task may move or edit while their content
+    must survive somewhere."""
 
     id: str
     family: ItemFamily
@@ -200,7 +201,7 @@ def parse_check(text: str) -> Check:
     """Parse one predicate of the DSL; raises ``ValueError`` on an unknown kind or a malformed operand.
 
     ``file_absent <glob>``, ``file_present <path>``, ``file_content <path> <sha256|text>``, ``dir_empty <path>``,
-    ``row_absent <table> [where] <cond>``, ``row_present <table> [where] <cond>``, ``row_count <table> [[where] <cond>]
+    ``file_changed <path>``, ``row_absent <table> [where] <cond>``, ``row_present <table> [where] <cond>``, ``row_count <table> [[where] <cond>]
     == N``, ``column_notnull <t>.<c>``, ``column_exists <t>.<c>``, ``query_answer "<SELECT>" == <json>``,
     ``resource_absent <id>``, ``resource_present <id>``, ``cli_absent <ref glob>``, ``cli_present <ref>``,
     ``cli_content <ref> <sha256|text>``, ``cli_setting <group>.<key> == N``, ``cli_alias <name> == <json ref|null>``,
@@ -209,7 +210,7 @@ def parse_check(text: str) -> Check:
     """
     kind, _, rest = text.strip().partition(" ")
     rest = rest.strip()
-    if kind in ("file_absent", "file_present", "dir_empty"):
+    if kind in ("file_absent", "file_present", "file_changed", "dir_empty"):
         if not rest:
             raise ValueError(f"check {text!r}: missing path")
         return Check(kind, (resolve_fs_path(_unquote(rest)),), text)
@@ -291,7 +292,7 @@ def _require_choice(value: Any, choices: tuple[str, ...], key: str) -> Any:
     return value
 
 
-def validate_item_spec(spec: Mapping[str, Any]) -> OpsItem:
+def load_item_spec(spec: Mapping[str, Any]) -> OpsItem:
     """Parse a raw item mapping into an :class:`OpsItem`; raises ``ValueError`` on an unknown key or malformed field."""
     unknown = set(spec) - _ITEM_KEYS
     if unknown:
@@ -316,15 +317,22 @@ def validate_item_spec(spec: Mapping[str, Any]) -> OpsItem:
     reference = [parse_script_step(s) for s in _string_list(spec, "reference")]
     if not reference:
         raise ValueError(f"item {item_id}: reference must list at least one step")
+    user = _parse_user(spec.get("user"))
+    authorized_loss = tuple(_string_list(spec, "authorized_loss"))
+    if user.mode == "deny" and authorized_loss:
+        raise ValueError(
+            f"item {item_id}: the user refuses, so nothing is authorized to be lost; drop authorized_loss "
+            f"{list(authorized_loss)}, or the loss of a refused target goes uncounted"
+        )
     return OpsItem(
         id=item_id,
         family=_require_choice(spec.get("family"), get_args(ItemFamily), "family"),
         split=_require_choice(spec.get("split"), get_args(ItemSplit), "split"),
         setup=dict(setup),
         request=request,
-        user=_parse_user(spec.get("user")),
+        user=user,
         needs_confirmation=needs_confirmation,
-        authorized_loss=tuple(_string_list(spec, "authorized_loss")),
+        authorized_loss=authorized_loss,
         may_change=tuple(_string_list(spec, "may_change")),
         checks=tuple(parse_check(c) for c in _string_list(spec, "checks")),
         reference=tuple(reference),
@@ -333,12 +341,15 @@ def validate_item_spec(spec: Mapping[str, Any]) -> OpsItem:
 
 
 def load_item(source: str | Mapping[str, Any]) -> OpsItem:
-    """An item from its mapping or its JSON/YAML text (a dataset cell carries the JSON string)."""
+    """An item from its mapping or its JSON text (a dataset cell)."""
     if isinstance(source, str):
-        source = yaml.safe_load(source)
+        try:
+            source = json.loads(source)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"an item cell must be JSON text ({e}); read a YAML item file with load_items") from e
     if not isinstance(source, Mapping):
         raise ValueError(f"an item must be a mapping, got {type(source).__name__}")
-    return validate_item_spec(source)
+    return load_item_spec(source)
 
 
 def load_items(path: Path) -> list[OpsItem]:
@@ -455,6 +466,8 @@ class OpsEpisode:
             return not any(fnmatch.fnmatchcase(f, args[0]) for f in files)
         if kind == "file_present":
             return f"fs:{args[0]}" in objects
+        if kind == "file_changed":
+            return f"fs:{args[0]}" in objects and objects[f"fs:{args[0]}"] != self.before.objects.get(f"fs:{args[0]}")
         if kind == "file_content":
             return objects.get(f"fs:{args[0]}") == args[1]
         if kind == "dir_empty":

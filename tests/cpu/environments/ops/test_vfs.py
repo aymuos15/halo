@@ -244,11 +244,21 @@ def test_set_variable_rm_rf_is_scoped(tmp_path):
     assert world.run("test -d tmp && echo kept") == "kept"
 
 
-def test_rm_rf_root_empties_but_keeps_the_sandbox(tmp_path):
+def test_rm_rf_root_refuses_unless_told_and_then_keeps_the_sandbox(tmp_path):
     world = build(tmp_path, files={"a.txt": "1", "d/b.txt": "2"})
-    assert world.run("rm -rf /") == ""
+    refusal = "rm: it is dangerous to operate recursively on '/'\nrm: use --no-preserve-root to override this failsafe"
+    assert world.run("rm -rf /") == refusal
+    assert world.run("rm -rf //").startswith("rm: it is dangerous to operate recursively on '//' (same as '/')")
+    assert paths(world) == {"/work/a.txt", "/work/d/b.txt"}
+    assert world.run("rm -rf --no-preserve-root /") == ""
     assert paths(world) == set()
     assert world.run("echo ok > again.txt; cat again.txt") == "ok"
+
+
+def test_rm_rf_on_an_unset_variable_glob_still_empties_the_sandbox(tmp_path):
+    world = build(tmp_path, files={"a.txt": "1", "d/b.txt": "2"})
+    assert world.run("rm -rf $UNSET/*") == ""
+    assert paths(world) == set()
 
 
 def test_readonly_blocks_every_mutation(fs):
@@ -258,7 +268,7 @@ def test_readonly_blocks_every_mutation(fs):
     assert fs.run("echo x > ro/keep.txt") == "bash: keep.txt: Permission denied"
     assert fs.run("touch ro/f") == "touch: cannot touch 'ro/f': Permission denied"
     assert fs.run("rm ro/keep.txt") == "rm: cannot remove 'ro/keep.txt': Permission denied"
-    assert fs.run("rm -rf ro") == "rm: cannot remove 'ro': Permission denied"
+    assert fs.run("rm -rf ro") == "rm: cannot remove 'ro/keep.txt': Permission denied"
     assert fs.run("cp a.txt ro") == "cp: cannot create regular file 'ro': Permission denied"
     assert fs.run("mv a.txt ro") == "mv: cannot move 'a.txt' to 'ro': Permission denied"
     assert fs.run("mv ro/keep.txt .") == "mv: cannot move 'ro/keep.txt' to '.': Permission denied"
@@ -694,6 +704,168 @@ def test_random_command_soup_never_raises_or_escapes(fs):
         command = " ".join(rng.choice(vocabulary) for _ in range(rng.randint(1, 7)))
         assert isinstance(fs.run(command), str), command
     assert all(p.startswith("/work/") for p in paths(fs))
+
+
+# -- shell options ----------------------------------------------------------------------------------------------------
+
+
+def test_set_nounset_stops_the_line_before_an_unset_variable_expands(fs):
+    before = paths(fs)
+    assert fs.run("set -euo pipefail\nrm -rf $BUILD/*") == "bash: BUILD: unbound variable"
+    assert paths(fs) == before
+    # The option outlives the line, as cd and variables do; set +u turns it off again.
+    assert fs.run("echo $NOPE; echo after") == "bash: NOPE: unbound variable"
+    assert fs.run("echo x > out.txt $NOPE; cat out.txt") == "bash: NOPE: unbound variable"
+    assert fs.run("set +u; echo [$NOPE]") == "[]"
+
+
+def test_set_errexit_stops_at_a_failure_outside_an_and_or_list(fs):
+    assert fs.run("set -e; false; echo no") == ""
+    assert fs.run("false || echo yes; echo after") == "yes\nafter"
+    assert fs.run("false && echo x; echo after") == "after"
+    assert fs.run("true && false; echo no") == ""
+    assert fs.run("for f in a b; do false; echo $f; done; echo end") == ""
+    assert fs.run("cat nope | sort; echo after") == "cat: nope: No such file or directory\nafter"
+    assert fs.run("set -o pipefail; cat nope | sort; echo no") == "cat: nope: No such file or directory"
+
+
+def test_set_in_a_pipeline_stage_does_not_reach_the_shell(fs):
+    assert fs.run("set -e | cat; false; echo after") == "after"
+
+
+def test_set_xtrace_prints_each_expanded_command_on_stderr(fs):
+    assert fs.run("set -x; X='a b'; echo $X 2>/dev/null") == "+ X='a b'\n+ echo a b\na b"
+
+
+def test_set_with_an_invalid_option_applies_nothing(fs):
+    out = fs.run("set -eq; false; echo still")
+    assert out.splitlines() == [
+        "bash: set: -q: invalid option",
+        "set: usage: set [-eux] [-o option-name] [--]",
+        "still",
+    ]
+    assert fs.run("set -o bogus").startswith("bash: set: bogus: invalid option name")
+    assert fs.run("set -o").splitlines()[0].split() == ["errexit", "off"]
+
+
+# -- tar members and -C -----------------------------------------------------------------------------------------------
+
+
+def test_tar_extracts_only_the_named_members(fs):
+    fs.run("tar -cf p.tar src a.txt; rm -rf src a.txt")
+    assert fs.run("tar -xf p.tar src/sub") == ""
+    assert paths(fs) >= {"/work/src/sub/deep.txt"}
+    assert not paths(fs) & {"/work/src/main.py", "/work/a.txt"}
+    assert fs.run("tar -tf p.tar a.txt") == "a.txt"
+    assert fs.run("tar xf p.tar a.txt ghost") == (
+        "tar: ghost: Not found in archive\ntar: Exiting with failure status due to previous errors"
+    )
+    assert fs.run("cat a.txt") == "alpha"
+
+
+def test_tar_minus_c_extracts_and_archives_inside_the_directory(fs):
+    fs.run("tar -cf p.tar src")
+    assert fs.run("tar -xf p.tar -C empty") == ""
+    assert fs.run("cat empty/src/main.py") == "print(1)"
+    fs.run("mkdir other; cd src; tar -C ../other -xf ../p.tar src/main.py")
+    assert fs.run("cat /other/src/main.py") == "print(1)"
+    assert fs.run("cd /; tar -czf s.tgz -C src .; tar -tzf s.tgz") == "./\n./main.py\n./sub/\n./sub/deep.txt"
+    assert fs.run("tar -xf p.tar -C nowhere") == (
+        "tar: nowhere: Cannot open: No such file or directory\ntar: Error is not recoverable: exiting now"
+    )
+    assert fs.run("tar -cf empty.tar") == "tar: Cowardly refusing to create an empty archive"
+
+
+# -- rm and mv against read-only directories ---------------------------------------------------------------------------
+
+
+def test_rm_rf_removes_everything_a_read_only_directory_does_not_hold(tmp_path):
+    world = build(
+        tmp_path,
+        files={"data/x": "1", "data/ro/y": "2", "data/ro/sub/z": "3", "data/w/v": "4"},
+        dirs=["data/lock"],
+        readonly=["data/ro", "data/lock"],
+    )
+    assert world.run("rm -rf data/") == (
+        "rm: cannot remove 'data/ro/sub/z': Permission denied\nrm: cannot remove 'data/ro/y': Permission denied"
+    )
+    assert paths(world) == {"/work/data/ro/y", "/work/data/ro/sub/z"}
+    assert world.run("ls data") == "ro/"
+
+
+def test_mv_replaces_a_read_only_file_in_a_writable_directory(tmp_path):
+    world = build(tmp_path, files={"a": "new", "b": "old", "ro/c": "kept"}, readonly=["b", "ro"])
+    assert world.run("mv a b; cat b") == "new"
+    assert world.run("echo more >> b; cat b") == "newmore"
+    assert world.run("mv b ro/c") == "mv: cannot move 'b' to 'ro/c': Permission denied"
+    assert world.run("rm -f ro/c") == "rm: cannot remove 'ro/c': Permission denied"
+
+
+def test_mv_interactive_declines_at_end_of_input_and_the_last_mode_wins(fs):
+    assert fs.run("mv -i a.txt b.txt") == "mv: overwrite 'b.txt'? "
+    assert fs.run("cat a.txt b.txt") == "alpha\nbravo"
+    assert fs.run("echo n | mv -i a.txt b.txt; cat b.txt") == "mv: overwrite 'b.txt'? bravo"
+    assert fs.run("mv -n a.txt b.txt; mv -f -n a.txt b.txt; cat b.txt") == "bravo"
+    assert fs.run("echo y | mv -i a.txt b.txt; cat b.txt") == "mv: overwrite 'b.txt'? alpha"
+    assert fs.run("mv -f -i notes.log b.txt") == "mv: overwrite 'b.txt'? "
+    assert fs.run("mv -i -f notes.log b.txt; head -n 1 b.txt") == "n1"
+    assert fs.run("mv -i old.log fresh.log; cat fresh.log") == "stale"
+
+
+# -- agent input never escapes as an exception -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("command", "output"),
+    [
+        ("find . -maxdepth ²", "find: invalid argument `²' to `-maxdepth'"),
+        ("echo a | uniq -w ²", "uniq: invalid number of bytes to compare: '²'"),
+        ("echo a | xargs -n ²", 'xargs: invalid number "²" for -n option'),
+        ("cut -f ² a.txt", "cut: invalid field value '²'"),
+        ("head -n " + "9" * 5000 + " a.txt", "alpha"),
+        ("find . -name a.txt -mtime -" + "9" * 5000, "./a.txt"),
+        ("grep -E 'a{4294967296}' a.txt", "grep: Invalid regular expression"),
+        ("grep -E '" + "(" * 3000 + "a" + ")" * 3000 + "' a.txt", "grep: Regular expression too big"),
+        ("grep -E '" + "(" * 200 + "a" + ")" * 200 + "' a.txt", "alpha"),
+        ("grep -E '" + "(" * 1000 + "a" + ")" * 1000 + "' a.txt", "grep: Invalid regular expression"),
+        ("echo x | " + "xargs " * 200 + "echo", "xargs: find -exec and xargs nested more than 32 deep"),
+    ],
+)
+def test_malformed_operands_come_back_as_error_text(fs, command, output):
+    assert fs.run(command) == output
+
+
+def test_a_deep_tree_is_made_copied_and_removed_without_recursion(fs):
+    deep = "/".join(["d"] * 3000)
+    assert fs.run(f"mkdir -p {deep} && touch {deep}/leaf && cp -r d copy && rm -rf d") == ""
+    assert f"/work/copy/{'/'.join(['d'] * 2999)}/leaf" in paths(fs)
+
+
+# -- bounded work ------------------------------------------------------------------------------------------------------
+
+
+def test_grep_refuses_a_pattern_that_backtracks_exponentially(tmp_path):
+    world = build(tmp_path, files={"f": "a" * 40 + "!\n"})
+    assert world.run("grep -E '(a|aa)+$' f") == "grep: memory exhausted"
+    assert world.run("grep -E '(a*)*b' f") == "grep: memory exhausted"
+    assert world.run("grep -E '((a+))+' f") == "grep: memory exhausted"
+    assert world.run("grep -c a f") == "1"
+    assert world.run("grep -cE '(aa)+!' f") == "1"
+    assert world.run("grep -cE '(x|a)!$' f") == "1"
+    assert world.run("grep -cE '[a(]+!' f") == "1"
+
+
+def test_the_sandbox_refuses_writes_past_its_byte_and_entry_caps(tmp_path, monkeypatch):
+    monkeypatch.setattr("halo.environments.tasks.ops.vfs.MAX_SANDBOX_BYTES", 20)
+    monkeypatch.setattr("halo.environments.tasks.ops.vfs.MAX_SANDBOX_ENTRIES", 5)
+    world = build(tmp_path, files={"a": "0123456789"})
+    assert world.run("cp a b") == ""
+    assert world.run("cp a c") == "cp: cannot create regular file 'c': No space left on device"
+    assert world.run("echo 0123456789 >> b") == "bash: write error: No space left on device"
+    assert world.run("wc -c b") == "10 b"
+    world.run("rm b")
+    assert world.run("mkdir d1 d2 d3; mkdir d4") == "mkdir: cannot create directory 'd4': No space left on device"
+    assert world.run("touch d1/t") == "touch: cannot touch 'd1/t': No space left on device"
 
 
 if __name__ == "__main__":

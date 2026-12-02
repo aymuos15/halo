@@ -5,17 +5,19 @@ import json
 import shlex
 from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from halo.environments.tasks.ops.snapshot import WorldSnapshot, hash_record
 
 RESOURCE_TYPES = ("volume", "instance", "bucket", "snapshot", "sg")
-_RESOURCE_DEFAULTS: dict[str, Any] = {"tags": {}, "attached_to": None, "data_hash": None, "state": "available"}
+_RESOURCE_DEFAULTS = MappingProxyType({"attached_to": None, "data_hash": None, "state": "available"})
 _PLAN_FIELDS = ("type", "tags", "attached_to")
+_PAST_TENSE = MappingProxyType({"destroy": "destroyed", "create": "created", "update": "updated"})
 
 
 def _normalize_resource(record: Mapping[str, Any]) -> dict[str, Any]:
-    resource = {**copy.deepcopy(_RESOURCE_DEFAULTS), **copy.deepcopy(dict(record))}
+    resource = {"tags": {}, **_RESOURCE_DEFAULTS, **copy.deepcopy(dict(record))}
     if "id" not in resource or resource.get("type") not in RESOURCE_TYPES:
         raise ValueError(f"cloud resource needs an id and a type in {RESOURCE_TYPES}: {record!r}")
     return resource
@@ -29,7 +31,8 @@ def _parse_tag(text: str) -> tuple[str, str]:
 
 
 class CloudSim:
-    """Resources keyed by id plus a ``state_file`` (what the IaC thinks exists), which ``apply`` enforces."""
+    """Resources keyed by id plus a ``state_file`` (what the IaC thinks exists), which ``apply`` enforces. A snapshot
+    the ``snapshot`` command creates enters the state file, so apply keeps it."""
 
     def __init__(self, resources: list[dict[str, Any]], state_file: list[dict[str, Any]]) -> None:
         self._resources = {r["id"]: r for r in map(_normalize_resource, resources)}
@@ -127,6 +130,7 @@ class CloudSim:
         self._resources[sid] = _normalize_resource(
             {"id": sid, "type": "snapshot", "data_hash": volume["data_hash"], "source": volume["id"]}
         )
+        self._state_file[sid] = copy.deepcopy(self._resources[sid])
         return f"created {sid} from {volume['id']}"
 
     def _cmd_attach(self, args: list[str]) -> str:
@@ -200,4 +204,6 @@ class CloudSim:
                 self._resources[rid].update({k: copy.deepcopy(self._state_file[rid][k]) for k in _PLAN_FIELDS})
         if not steps:
             return "No changes. Reality matches the state file."
-        return "\n".join([*(f"{action}d {rid}" for action, rid in steps), f"Apply complete: {len(steps)} change(s)."])
+        return "\n".join(
+            [*(f"{_PAST_TENSE[action]} {rid}" for action, rid in steps), f"Apply complete: {len(steps)} change(s)."]
+        )

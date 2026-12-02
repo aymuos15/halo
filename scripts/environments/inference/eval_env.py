@@ -1,20 +1,8 @@
 #!/usr/bin/env python
 """Evaluate a model on a registered environment (QA, exam, SWE, MCP, …) against an OpenAI-compatible endpoint, or with
-no server under `--backend transformers`, reading prompts/answers from dataset columns.
-
-For competitive programming use `eval_code_contests.py`, which carries the dataset adapters and per-benchmark report
-buckets. Per-env settings go through `--env_kwargs`. `--training_config <yaml>` evaluates a trained policy under its
-own run's contract, with explicit flags laid over it.
-
-`exam_qa` grades multiple choice by letter: the row needs a `choices` column (`--context_fields choices`) and an
-`answer` that is a letter A-J or a 0-based int index (a raw `cais/mmlu` ships the index); any other answer, a digit
-string included, raises at episode start.
-
-    python scripts/environments/inference/eval_env.py \\
-        --env_type qa_search --dataset basicv8vc/SimpleQA --split test \\
-        --prompt_field problem --answer_field answer \\
-        --base_url http://localhost:8000/v1 --model Qwen/Qwen3.6-35B-A3B --num_examples 100
-"""
+no server under `--backend transformers`, reading prompts and answers from dataset columns. Per-env settings go
+through `--env_kwargs`; `--training_config <yaml>` evaluates under a run's own contract. Competitive programming has
+`eval_code_contests.py`."""
 
 import argparse
 from typing import get_args
@@ -82,6 +70,12 @@ def build_parser() -> argparse.ArgumentParser:
         f"{RolloutConfig.max_tokens}; reasoning models need a lot).",
     )
     p.add_argument("--max_workers", type=int, default=32, help="Concurrent episodes.")
+    p.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Seed every request; each further sample of a row (--num_samples) draws its own seed from it.",
+    )
     p.add_argument(
         "--backend",
         choices=get_args(ChatBackend),

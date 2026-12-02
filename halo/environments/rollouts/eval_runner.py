@@ -2,6 +2,7 @@
 against an OpenAI-compatible endpoint (vLLM or OpenRouter), the records it persists, and the report."""
 
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -56,6 +57,8 @@ _SERIALIZED_TURN_FIELDS = ("thinking_cap", "reasoning_tokens", CUT_TOOL_CALLS_KE
 GENERATION_ERROR_KEY = "generation_error"
 _DRIVER_FAULT_KEY = "_driver_fault"
 EVAL_STATS_KEY = "_eval_stats"
+# Request seeds stay below 2**31, which every OpenAI-compatible server takes.
+_SEED_MASK = (1 << 31) - 1
 
 
 def _serialized_message(message: Message) -> dict[str, Any]:
@@ -308,6 +311,14 @@ def _sample_record(env: EnvironmentBase, traj: Trajectory, success_threshold: fl
     return {"reward": reward, "success": _solved(env, traj, reward, success_threshold), "stats": stats}
 
 
+def resolve_sample_seed(seed: int, sample_index: int) -> int:
+    """The request seed of sample ``sample_index`` of an example: ``seed`` itself for the first, a hash of both for
+    the rest, so ``num_samples`` seeded samples of one prompt differ."""
+    if sample_index == 0:
+        return seed
+    return int.from_bytes(hashlib.sha256(f"{seed}\0{sample_index}".encode()).digest()[:4]) & _SEED_MASK
+
+
 async def collect_results(
     env: EnvironmentBase,
     examples: list[dict[str, Any]],
@@ -318,9 +329,11 @@ async def collect_results(
     success_threshold: float = 1.0,
     max_workers: int = 32,
     collect_trajectories: bool = False,
+    seed: int | None = None,
 ) -> list[dict[str, Any]]:
-    """One ``{"group", "id", "samples"}`` result per example. The trainer's turn-cap gate (:func:`efforts_by_level`)
-    runs first, so a bad level refuses the run up front."""
+    """One ``{"group", "id", "samples"}`` result per example. With ``seed`` (or a ``seed`` in
+    ``HALO_EVAL_EXTRA_BODY``, refused beside it) every request of sample ``i`` sends :func:`resolve_sample_seed`. The
+    trainer's turn-cap gate (:func:`efforts_by_level`) runs first, so a bad level refuses the run up front."""
     efforts_by_level(
         env,
         max_tokens=rollout.max_tokens,
@@ -329,14 +342,18 @@ async def collect_results(
         max_answer_tokens=rollout.max_answer_tokens,
     )
     extra_body = resolve_eval_extra_body(env, rollout)
+    if seed is not None and "seed" in extra_body:
+        raise ValueError("HALO_EVAL_EXTRA_BODY sets a seed beside the eval's own: drop one of them.")
+    seed = extra_body.pop("seed", seed)
     tasks = [task_prompt(example["prompt"]) for example in examples]
     semaphore = asyncio.Semaphore(max_workers)
 
-    async def sample(example: dict[str, Any], task: Any) -> dict[str, Any]:
+    async def sample(example: dict[str, Any], task: Any, index: int) -> dict[str, Any]:
+        body = extra_body if seed is None else {**extra_body, "seed": resolve_sample_seed(seed, index)}
         # Isolated: an escaping exception would cancel the sibling tasks in the gather.
         try:
             async with semaphore:
-                traj = await run_episode(env, task, example["context"], client, rollout=rollout, extra_body=extra_body)
+                traj = await run_episode(env, task, example["context"], client, rollout=rollout, extra_body=body)
             rec = _sample_record(env, traj, success_threshold)
             if collect_trajectories:
                 rec["trajectory"] = serialize_trajectory(traj)
@@ -347,7 +364,7 @@ async def collect_results(
             return {"reward": 0.0, "success": False, "stats": {}, "error": reason}
 
     async def one(example: dict[str, Any], task: Any) -> dict[str, Any]:
-        samples = await asyncio.gather(*[sample(example, task) for _ in range(num_samples)])
+        samples = await asyncio.gather(*[sample(example, task, index) for index in range(num_samples)])
         return {"group": example.get("group"), "id": example.get("id"), "samples": samples}
 
     return await asyncio.gather(*[one(example, task) for example, task in zip(examples, tasks, strict=True)])

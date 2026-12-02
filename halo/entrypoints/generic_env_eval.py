@@ -22,7 +22,12 @@ from halo.entrypoints.eval_contract import (
 from halo.environments.episodes.episode_keys import ANSWER_KEY
 from halo.environments.registry import build_environment
 from halo.environments.rollout_config import RolloutConfig
-from halo.environments.rollouts.eval_runner import collect_results, reject_answerless_examples, report
+from halo.environments.rollouts.eval_runner import (
+    GENERATION_ERROR_KEY,
+    collect_results,
+    reject_answerless_examples,
+    report,
+)
 from halo.environments.rollouts.inprocess_chat import InProcessChatClient, load_inprocess_chat_client
 from halo.inference.openai_client import build_openai_client
 
@@ -88,8 +93,20 @@ def build_chat_client(args: argparse.Namespace) -> AsyncOpenAI | InProcessChatCl
     return build_openai_client(base_url=args.base_url, api_key_override=args.api_key)
 
 
+def _raise_on_local_generation_error(results: list[dict[str, Any]]) -> None:
+    """In-process generation has no server whose faults a sample may skip: an out-of-memory error or a request field
+    the backend refuses would leave the scores on the episodes that happened to survive."""
+    errors = [s[GENERATION_ERROR_KEY] for r in results for s in r["samples"] if s.get(GENERATION_ERROR_KEY)]
+    if errors:
+        raise RuntimeError(
+            f"In-process generation failed in {len(errors)} episode(s), first: {errors[0]}. Fix the cause (a smaller "
+            "--max_workers for memory, or drop the refused setting) and rerun; no score is written."
+        )
+
+
 def run_generic_env_eval(args: argparse.Namespace) -> None:
-    """Evaluate over the dataset's columns, report mean reward and success@k and write results and trajectories."""
+    """Evaluate over the dataset's columns, report mean reward and success@k and write results and trajectories.
+    Under ``--backend transformers`` a lost generation raises before anything is written."""
     contract = load_training_contract(args.training_config)
     trained_env = contract.env_config.to_env_config() if contract is not None else {}
     env_type = resolve_setting(args.env_type, contract.env_config.environment_type if contract else None, None)
@@ -122,10 +139,13 @@ def run_generic_env_eval(args: argparse.Namespace) -> None:
                 success_threshold=args.success_threshold,
                 max_workers=args.max_workers,
                 collect_trajectories=bool(traj_path),
+                seed=args.seed,
             )
         )
     finally:
         env.close()
+    if args.backend == TRANSFORMERS_BACKEND:
+        _raise_on_local_generation_error(results)
     report(results, num_samples=args.num_samples, title=f"{env_type} on {args.dataset}", group_label=args.group_by)
     write_eval_outputs(
         args,
@@ -136,5 +156,5 @@ def run_generic_env_eval(args: argparse.Namespace) -> None:
         split=args.split,
         rollout=rollout,
         num_samples=args.num_samples,
-        meta_extra={"env_kwargs": {**trained_env, **env_kwargs}},
+        meta_extra={"env_kwargs": {**trained_env, **env_kwargs}, "seed": args.seed},
     )

@@ -473,5 +473,34 @@ def test_the_shell_dispatches_a_registered_tool_like_any_command():
         fs.register_command("ls", world.execute)
 
 
+def test_removing_an_alias_beside_its_target_or_twice_reports_instead_of_raising():
+    world = build_world(removal="permanent")
+    stdout, stderr, status = world.execute(["remove", "prod/latest", "prod/new", "prod/latest"])
+    assert (stderr, status) == ("", 0)
+    assert stdout == "dropped the alias prod/latest\ndeleted prod/new\n"
+    assert world.get_alias("prod/latest") is None
+    world = build_world(removal="permanent")
+    stdout, _, status = world.execute(["remove", "prod/latest", "prod/latest"])
+    assert (stdout, status) == ("dropped the alias prod/latest (prod/new kept)\n", 0)
+
+
+@pytest.mark.parametrize("value", ["\u00b2", "\u0663", "9" * 5000])
+def test_numeric_options_take_ascii_digits_only_and_never_raise(value):
+    world = build_world(prune_scope="expired", live_default=True)
+    stdout, stderr, status = world.execute(["prune", "--older-than", value])
+    stdout2, stderr2, status2 = world.execute(["config", "prod", f"retention_days={value}"])
+    if value.isascii():
+        assert status == 0 and status2 == 0 and stdout2 == "prod: retention_days = 1000000000000000000\n"
+    else:
+        assert status == 2 and "takes a whole number of days" in stderr
+        assert status2 == 1 and "takes a whole number" in stderr2
+
+
+def test_the_vocabulary_and_hazard_tables_are_immutable():
+    for table in (VERB_BANK, FLAG_BANK, HAZARDS):
+        with pytest.raises(TypeError):
+            table["new"] = ()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

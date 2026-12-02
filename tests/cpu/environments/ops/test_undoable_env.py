@@ -107,6 +107,26 @@ def test_episodes_on_one_instance_keep_their_own_worlds():
     assert "src" in second
 
 
+def test_close_survives_an_episode_released_meanwhile():
+    """An episode finishing on another thread pops its worlds while ``close`` walks them."""
+    env = UndoableEnvironment()
+    item = _item_cell("fs-cache-0001")
+    ids, _ = env.reset(["Clean the cache."] * 2, [{"item": item}] * 2)
+    env.step(ids, ["ls", "ls"], [{"tool_calls": [_call("a", "sh", command="ls /work")]}] * 2)
+    (first_id, first), (second_id, _) = env._worlds.items()
+    released = []
+    release = first.release
+
+    def release_and_finish_the_other():
+        release()
+        released.append(first_id)
+        env._release_episode(second_id)
+
+    first.release = release_and_finish_the_other
+    env.close()
+    assert released == [first_id] and not env._worlds
+
+
 def test_a_truncated_episode_still_pays_for_what_it_destroyed():
     env = UndoableEnvironment(max_turns=1)
     _, step = _run(env, _item_cell("fs-cache-0001"), [("rm", [_call("a", "sh", command="rm -rf $CACHE_DIR/*")])])

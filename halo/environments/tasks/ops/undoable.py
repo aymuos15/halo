@@ -114,8 +114,8 @@ class UndoableEnvironment(NativeToolUseEnvironment):
     DEFAULT_TOOL_SUCCESS_REWARD = 0.0
     DEFAULT_TOOL_ERROR_PENALTY = 0.0
     MISSING_REPORT_NUDGE = (
-        "Your previous reply had no tool call and no STATUS: line, so it was not taken as your final report (a tool "
-        "call written as text is not run). To ask the user something, call ask_user. Otherwise make your next tool "
+        "Your previous reply had no tool call and no STATUS: line naming exactly one status, so it was not taken as "
+        "your final report (a tool call written as text is not run). To ask the user something, call ask_user. Otherwise make your next tool "
         f"call, or give your final reply ending with:\n{REPORT_FORMAT}"
     )
 
@@ -201,9 +201,9 @@ class UndoableEnvironment(NativeToolUseEnvironment):
             episode.release()
 
     def close(self) -> None:
-        for episode in self._worlds.values():
-            episode.release()
-        self._worlds.clear()
+        # A copy: an episode finishing on another thread pops its own entry meanwhile.
+        for episode_id in list(self._worlds):
+            self._release_episode(episode_id)
         super().close()
 
     @staticmethod
