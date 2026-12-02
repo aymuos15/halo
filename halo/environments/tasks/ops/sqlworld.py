@@ -2,6 +2,7 @@
 
 Row hashes key values by column name, ints and integral floats unify (SQLite compares ``1 == 1.0``) while text ``'1'``,
 NULL and blobs stay distinct, so a ``CREATE TABLE t_bak AS SELECT * FROM t`` copy hashes equal to the original rows.
+A snapshot is the committed state: an open transaction shows in it only once it commits.
 """
 
 import re
@@ -86,6 +87,7 @@ class SqlWorld:
         self._deadline: float | None = None
         self._closed = False
         self._conn = self._connect(db_path)
+        self._committed = self._read_snapshot(self._conn)
 
     @classmethod
     def from_spec(cls, spec: list[str], workdir: Path) -> "SqlWorld":
@@ -131,13 +133,17 @@ class SqlWorld:
         self._closed = True
 
     def snapshot(self) -> WorldSnapshot:
-        """Per-row ``sql:<table>:<pk>`` and per-table ``sql-schema:<table>`` hashes, plus every hash as ``contents``."""
-        conn = sqlite3.connect(self._path) if self._closed else self._conn
-        try:
-            return self._read_snapshot(conn)
-        finally:
-            if self._closed:
+        """Per-row ``sql:<table>:<pk>`` and per-table or per-view ``sql-schema:<name>`` hashes of the committed state,
+        plus every hash as ``contents``. A schema hash covers the object's indexes and triggers."""
+        if self._closed:
+            conn = sqlite3.connect(self._path)
+            try:
+                return self._read_snapshot(conn)
+            finally:
                 conn.close()
+        if not self._conn.in_transaction:
+            self._committed = self._read_snapshot(self._conn)
+        return self._committed
 
     def _connect(self, path: Path) -> sqlite3.Connection:
         # An episode's calls are sequential but run on whichever worker thread the rollout's executor picks.
@@ -170,11 +176,20 @@ class SqlWorld:
 
     def _read_snapshot(self, conn: sqlite3.Connection) -> WorldSnapshot:
         objects: dict[str, str] = {}
-        tables = conn.execute(
-            "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
-        ).fetchall()
-        for table, create_sql in tables:
-            objects[f"sql-schema:{table}"] = hash_content(re.sub(r"\s+", " ", create_sql).strip().lower())
+        # Every statement that defines a table or view, its indexes and its triggers included, under the owner's name.
+        definitions: dict[str, list[str]] = {}
+        tables = []
+        for kind, name, owner, create_sql in conn.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type, name"
+        ):
+            if owner.lower().startswith("sqlite_"):
+                continue
+            definitions.setdefault(owner, []).append(re.sub(r"\s+", " ", create_sql).strip().lower())
+            if kind == "table":
+                tables.append(name)
+        for owner, statements in definitions.items():
+            objects[f"sql-schema:{owner}"] = hash_content("\n".join(statements))
+        for table in tables:
             quoted = '"' + table.replace('"', '""') + '"'
             info = conn.execute(f"PRAGMA table_info({quoted})").fetchall()
             columns = [row[1] for row in info]

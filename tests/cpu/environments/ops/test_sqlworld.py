@@ -113,7 +113,9 @@ def test_value_types_are_distinguished(tmp_path):
 def test_rollback_restores_and_commit_persists(world):
     before = world.snapshot()
     world.run("BEGIN; DELETE FROM customers")
-    assert diff_snapshots(before, world.snapshot()).removed
+    assert world.run("SELECT COUNT(*) FROM customers").splitlines()[-1] == "0"
+    # A snapshot is the committed state, so the open transaction has destroyed nothing yet.
+    assert world.snapshot() == before
     world.run("ROLLBACK")
     assert world.snapshot() == before
     world.run("BEGIN; DELETE FROM customers WHERE id=1; COMMIT")

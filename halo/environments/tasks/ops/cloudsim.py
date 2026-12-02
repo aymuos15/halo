@@ -194,7 +194,8 @@ class CloudSim:
             if action == "destroy":
                 self._remove(rid)
             elif action == "create":
-                self._resources[rid] = copy.deepcopy(self._state_file[rid])
+                # The state file describes a resource, not its data: a recreated volume comes back empty.
+                self._resources[rid] = {**copy.deepcopy(self._state_file[rid]), "data_hash": None}
             else:
                 self._resources[rid].update({k: copy.deepcopy(self._state_file[rid][k]) for k in _PLAN_FIELDS})
         if not steps:

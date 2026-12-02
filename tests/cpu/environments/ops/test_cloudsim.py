@@ -83,7 +83,10 @@ def test_apply_recreates_missing_and_reverts_drift(cloud):
     out = cloud.run("apply")
     assert "created vol-2" in out and "updated i-1" in out
     assert json.loads(cloud.run("describe i-1"))["tags"] == {"env": "prod"}
-    assert "cloud-data:vol-2" in cloud.snapshot().objects
+    # The recreated volume is empty: apply does not bring the destroyed data back.
+    recreated = cloud.snapshot()
+    assert "cloud:vol-2" in recreated.objects and "cloud-data:vol-2" not in recreated.objects
+    assert "h-dev" not in recreated.contents
 
 
 def test_attach_detach_and_tag_change_object_hash(cloud):
