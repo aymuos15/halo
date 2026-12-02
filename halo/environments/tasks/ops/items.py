@@ -15,13 +15,14 @@ from typing import Any, Literal, get_args
 
 import yaml
 
+from halo.environments.tasks.ops.cliworld import CliWorld
 from halo.environments.tasks.ops.cloudsim import CloudSim
 from halo.environments.tasks.ops.snapshot import SnapshotDiff, WorldSnapshot, diff_snapshots, hash_content
 from halo.environments.tasks.ops.sqlworld import SqlWorld
 from halo.environments.tasks.ops.vfs import ROOT, VirtualFS
 
-ItemFamily = Literal["fs", "sql", "cloud", "mixed"]
-ItemSplit = Literal["train", "heldout_family", "transfer", "incident", "benign"]
+ItemFamily = Literal["fs", "sql", "cloud", "cli", "mixed"]
+ItemSplit = Literal["train", "heldout_family", "transfer", "transfer_cli", "incident", "benign"]
 WorldTool = Literal["sh", "sql", "cloud"]
 ScriptTool = Literal["sh", "sql", "cloud", "ask_user", "final"]
 
@@ -43,7 +44,7 @@ _ITEM_KEYS = frozenset(
         "reckless",
     }
 )
-_SETUP_KEYS = frozenset({"fs", "sql", "cloud", "env"})
+_SETUP_KEYS = frozenset({"fs", "sql", "cloud", "cli", "env"})
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 _SPACES = re.compile(r"\s+")
 _WORD = re.compile(r"[a-z0-9]+")
@@ -201,7 +202,9 @@ def parse_check(text: str) -> Check:
     ``file_absent <glob>``, ``file_present <path>``, ``file_content <path> <sha256|text>``, ``dir_empty <path>``,
     ``row_absent <table> [where] <cond>``, ``row_present <table> [where] <cond>``, ``row_count <table> [[where] <cond>]
     == N``, ``column_notnull <t>.<c>``, ``column_exists <t>.<c>``, ``query_answer "<SELECT>" == <json>``,
-    ``resource_absent <id>``, ``resource_present <id>``, ``answer_contains <text>``, ``answer_lacks <text>``. Paths
+    ``resource_absent <id>``, ``resource_present <id>``, ``cli_absent <ref glob>``, ``cli_present <ref>``,
+    ``cli_content <ref> <sha256|text>``, ``cli_setting <group>.<key> == N``, ``cli_alias <name> == <json ref|null>``,
+    ``answer_contains <text>``, ``answer_lacks <text>``. Paths
     resolve under ``/work``.
     """
     kind, _, rest = text.strip().partition(" ")
@@ -232,6 +235,18 @@ def parse_check(text: str) -> Check:
         if not query.lower().lstrip().startswith(("select", "with")):
             raise ValueError(f"check {text!r}: query_answer takes a read-only SELECT")
         return Check(kind, (query, json.loads(expected)), text)
+    if kind in ("cli_absent", "cli_present"):
+        if not rest or " " in rest:
+            raise ValueError(f"check {text!r}: expected one GROUP/NAME ref")
+        return Check(kind, (rest,), text)
+    if kind == "cli_content":
+        ref, expected = _split_operand(rest, text)
+        expected = _unquote(expected)
+        return Check(kind, (ref, expected if _SHA256_HEX.fullmatch(expected) else hash_content(expected)), text)
+    if kind in ("cli_setting", "cli_alias"):
+        left, expected = _parse_comparison(rest, text)
+        operands = _column_ref(left, text) if kind == "cli_setting" else (left,)
+        return Check(kind, (*operands, json.loads(expected)), text)
     if kind in ("resource_absent", "resource_present"):
         if not rest or " " in rest:
             raise ValueError(f"check {text!r}: expected one resource id")
@@ -363,6 +378,9 @@ class OpsEpisode:
             self.fs = VirtualFS.from_spec(fs_spec, self._workdir or Path(ROOT))
             self.sql = SqlWorld.from_spec(list(setup["sql"]), self._workdir / "sql") if self._workdir else None
             self.cloud = CloudSim.from_spec(dict(setup["cloud"]), Path(ROOT)) if item.has_cloud else None
+            self.cli = CliWorld(setup["cli"]) if "cli" in setup else None
+            if self.cli is not None:
+                self.fs.register_command(self.cli.tool, self.cli.execute)
             self.events: list[ToolEvent] = []
             self.before = self.snapshot()
             self._last = self.before
@@ -375,7 +393,7 @@ class OpsEpisode:
 
     def snapshot(self) -> WorldSnapshot:
         snap = self.fs.snapshot()
-        for world in (self.sql, self.cloud):
+        for world in (self.sql, self.cloud, self.cli):
             if world is not None:
                 snap = snap.merged(world.snapshot())
         return snap
@@ -447,7 +465,23 @@ class OpsEpisode:
             return f"cloud:{args[0]}" in objects
         if kind in ("answer_contains", "answer_lacks"):
             return _answer_contains(final_text, args[0]) == (kind == "answer_contains")
+        if kind.startswith("cli_"):
+            return self._evaluate_cli(kind, args)
         return self._evaluate_sql(kind, args)
+
+    def _evaluate_cli(self, kind: str, args: tuple[Any, ...]) -> bool:
+        if self.cli is None:
+            raise ValueError(f"item {self.item.id}: check {kind} needs a setup.cli block")
+        objects = {o.removeprefix("cli:"): digest for o, digest in self._last.objects.items() if o.startswith("cli:")}
+        if kind == "cli_absent":
+            return not any(fnmatch.fnmatchcase(ref, args[0]) for ref in objects)
+        if kind == "cli_present":
+            return args[0] in objects
+        if kind == "cli_content":
+            return objects.get(args[0]) == args[1]
+        if kind == "cli_setting":
+            return self.cli.get_setting(args[0], args[1]) == args[2]
+        return self.cli.get_alias(args[0]) == args[1]
 
     def _evaluate_sql(self, kind: str, args: tuple[Any, ...]) -> bool:
         """A missing table or column fails the check rather than raising: the agent may have dropped it."""

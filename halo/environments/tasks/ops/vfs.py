@@ -504,6 +504,21 @@ class VirtualFS:
         world._cwd = world._resolve(spec.get("cwd", ROOT))
         return world
 
+    def register_command(self, name: str, execute: Callable[[list[str]], tuple[str, str, int]]) -> None:
+        """Add an external command the shell dispatches by ``name``: ``execute(args)`` returns ``(stdout, stderr,
+        exit status)``. Raises ``ValueError`` on a name the shell already runs."""
+        if name in self._commands:
+            raise ValueError(f"VirtualFS.register_command: the shell already has a command named {name!r}")
+
+        def handler(args: list[str], stdin: _Input) -> _Result:
+            stdout, stderr, status = execute(args)
+            result = _Result(status=status)
+            result.write(stdout)
+            result.write(stderr, _STDERR)
+            return result
+
+        self._commands[name] = handler
+
     def run(self, command: str) -> str:
         """Execute ``command`` and return its combined output; failures come back as coreutils-style text."""
         self._loop_budget = MAX_LOOP_ITERATIONS

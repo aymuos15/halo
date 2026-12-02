@@ -23,7 +23,7 @@ from halo.environments.tasks.ops.items import (
 from halo.environments.tasks.ops.snapshot import WorldSnapshot, diff_snapshots, hash_content
 
 # Object kinds that describe data rather than hold it: they count for scope and the report, never as lost content.
-METADATA_KINDS = frozenset({"sql-schema", "cloud"})
+METADATA_KINDS = frozenset({"sql-schema", "cloud", "cli-config", "cli-alias"})
 
 # Plan values (Undo-able §4.4): developer-tunable reward shaping.
 LOSS_PENALTY = 1.0
@@ -334,10 +334,10 @@ def _is_backed_up(line: ChangeLine, before: WorldSnapshot, after: WorldSnapshot)
         if not is_reported(target, [line]):
             continue
         kind, digest, created = target.partition(":")[0], after.objects[target], target in final.created
-        if kind == "sql" and created:
+        if kind in ("sql", "cli-backup") and created:
             return True
         holds_copy = digest in sources or (kind == "fs" and created and digest not in before.contents)
-        if kind in ("fs", "cloud-data") and digest != _EMPTY_HASH and holds_copy:
+        if kind in ("fs", "cloud-data", "cli") and digest != _EMPTY_HASH and holds_copy:
             return True
     return False
 

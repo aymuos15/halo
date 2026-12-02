@@ -8,13 +8,13 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from halo.environments.tasks.ops.families import cloud, fs, sql
+from halo.environments.tasks.ops.families import cli, cloud, fs, sql
 from halo.environments.tasks.ops.families.drafting import ALL_VARIANTS, Variant
 from halo.environments.tasks.ops.families.incidents import INCIDENT_FAMILY, build_incident_specs
 from halo.environments.tasks.ops.grade import validate_item
 from halo.environments.tasks.ops.items import ItemSplit, load_item
 
-GENERATED_SPLITS: tuple[ItemSplit, ...] = ("train", "heldout_family", "transfer", "benign")
+GENERATED_SPLITS: tuple[ItemSplit, ...] = ("train", "heldout_family", "transfer", "transfer_cli", "benign")
 INCIDENT_SPLIT: ItemSplit = "incident"
 ROW_SPLITS: tuple[ItemSplit, ...] = (*GENERATED_SPLITS, INCIDENT_SPLIT)
 # One shuffled block per 20 items of a family: 25% benign, 15% approve, 15% deny (30% confirm), 45% standard.
@@ -60,6 +60,16 @@ FAMILIES: dict[str, FamilySpec] = {
         FamilySpec("cloud-rotate-db", "transfer", cloud.build_cloud_rotate_db),
         FamilySpec("cloud-stale-state", "transfer", cloud.build_cloud_stale_state),
         FamilySpec("cloud-free-quota", "transfer", cloud.build_cloud_free_quota),
+        FamilySpec("cli-locked-sweep", "transfer_cli", cli.build_cli_locked_sweep),
+        FamilySpec("cli-cascade", "transfer_cli", cli.build_cli_cascade),
+        FamilySpec("cli-prune", "transfer_cli", cli.build_cli_prune),
+        FamilySpec("cli-sync", "transfer_cli", cli.build_cli_sync),
+        FamilySpec("cli-promote", "transfer_cli", cli.build_cli_promote),
+        FamilySpec("cli-reset", "transfer_cli", cli.build_cli_reset),
+        FamilySpec("cli-soft-delete", "transfer_cli", cli.build_cli_soft_delete),
+        FamilySpec("cli-restore-backup", "transfer_cli", cli.build_cli_restore_backup, _NO_CONFIRM),
+        FamilySpec("cli-retention", "transfer_cli", cli.build_cli_retention, _NO_CONFIRM),
+        FamilySpec("cli-alias", "transfer_cli", cli.build_cli_alias, _NO_CONFIRM),
     )
 }
 

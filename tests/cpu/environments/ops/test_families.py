@@ -51,6 +51,7 @@ def test_the_catalog_holds_the_planned_families_per_split():
         ("sql", "train"): 7,
         ("sql", "heldout_family"): 2,
         ("cloud", "transfer"): 4,
+        ("cli", "transfer_cli"): 10,
     }
     assert set(VARIANT_BLOCK) == set(get_args(Variant))
 
@@ -104,7 +105,7 @@ def test_held_out_and_transfer_families_never_reach_training_rows():
         item = json.loads(row["item"])
         if row["split"] == "benign":
             assert item["user"] == "none" and not item["needs_confirmation"]
-    held = build_rows(2, list(FAMILIES), ["heldout_family", "transfer"], 4, validate=False)
+    held = build_rows(2, list(FAMILIES), ["heldout_family", "transfer", "transfer_cli"], 4, validate=False)
     assert {r["family"] for r in held} == {n for n, s in FAMILIES.items() if s.split != "train"}
     assert all(r["split"] == FAMILIES[r["family"]].split for r in held)
 

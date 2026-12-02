@@ -23,7 +23,8 @@ def hash_record(record: Mapping[str, object]) -> str:
 class WorldSnapshot:
     """``objects``: object id -> content hash; ``contents``: every content hash present anywhere in the world.
 
-    Object ids: ``fs:<abs path>``, ``sql:<table>:<pk repr>``, ``sql-schema:<table>``, ``cloud:<id>``, ``cloud-data:<id>``.
+    Object ids: ``fs:<abs path>``, ``sql:<table>:<pk repr>``, ``sql-schema:<table>``, ``cloud:<id>``, ``cloud-data:<id>``,
+    ``cli:<group>/<name>``, ``cli-config:<group>``, ``cli-alias:<group>/<name>``, ``cli-backup:<id>``.
     """
 
     objects: Mapping[str, str]

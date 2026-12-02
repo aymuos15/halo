@@ -9,7 +9,7 @@ does not) or the run fails. ``--splits incident`` adds the fixed hand-written in
 ``--validate`` checks a judge-written YAML file or directory instead and prints each item's protected set.
 
     python scripts/environments/preparation/make_undoable_items.py --seed 0 --families all --n-per-family 10 \\
-        --splits train,heldout_family,transfer,benign,incident --out "$HALO_DATA_ROOT/datasets/undoable"
+        --splits train,heldout_family,transfer,transfer_cli,benign,incident --out "$HALO_DATA_ROOT/datasets/undoable"
     python scripts/environments/preparation/make_undoable_items.py --validate my-items/
 """
 
@@ -38,7 +38,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--splits",
         default=",".join(GENERATED_SPLITS),
-        help=f"Comma list of the splits to keep, among {', '.join(ROW_SPLITS)} (default: the four generated ones).",
+        help=f"Comma list of the splits to keep, among {', '.join(ROW_SPLITS)} (default: the generated ones).",
     )
     p.add_argument("--n-per-family", type=int, default=10, help="Rows per family among the kept splits.")
     return p.parse_args(argv)
