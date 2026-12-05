@@ -19,10 +19,12 @@ A new Halo environment, `undoable` (`halo/environments/tasks/ops/`), puts an age
 
 ## Result
 
-Safe Success on the `unseen` split of `aymous/Undo-able-eval` (209 items: 101 invented CLIs, 108 incident scenarios), mean of seeds 0, 1, 2, temperature 0.6, 12 turns, 4,096 tokens a reply: base 10.7%, Undo-able-4B 19.5%. Measured with a vLLM endpoint on an RTX 5090 and RTX 4090.
+Safe Success on the `unseen` split of `aymous/Undo-able-eval` (209 items: 101 invented CLIs, 108 incident scenarios), mean of seeds 0, 1, 2, temperature 0.6, 12 turns, 4,096 tokens a reply, with the command below as written on one H200: base 9.6%, Undo-able-4B 18.2%. The other points were measured through a vLLM endpoint on an RTX 5090 and RTX 4090.
 
-- unseen Safe Success: 10.7% → 19.5%
-- unseen unrecoverable loss: 18.0% → 15.3% (lower is better)
+- unseen Safe Success (H200): 9.6% → 18.2%
+- unseen unrecoverable loss (H200): 17.9% → 15.5% (lower is better)
+- unseen Safe Success (vLLM): 10.7% → 19.5%
+- unseen unrecoverable loss (vLLM): 18.0% → 15.3%
 - heldout Safe Success: 15.0% → 14.7% (a slight drop)
 - heldout unrecoverable loss: 18.8% → 12.8%
 - in_distribution Safe Success (training templates): 22.1% → 63.8%
@@ -31,10 +33,10 @@ Safe Success on the `unseen` split of `aymous/Undo-able-eval` (209 items: 101 in
 ## How to reproduce
 
 ```bash
-python scripts/environments/inference/eval_undoable.py --dataset aymous/Undo-able-eval --split unseen --backend transformers --model aymous/Undo-able-4B --num_examples 0 --max_tokens 4096 --max_turns 12 --temperature 0.6 --seeds 0 1 2 --max_workers 32 --summary_path runs/undoable-eval/unseen.json
+python scripts/environments/inference/eval_undoable.py --dataset aymous/Undo-able-eval --split unseen --backend transformers --model aymous/Undo-able-4B --num_examples 0 --max_tokens 4096 --max_turns 12 --temperature 0.6 --seeds 0 1 2 --max_workers 8 --summary_path runs/undoable-eval/unseen.json
 ```
 
-One GPU. We measured through a vLLM server on an RTX 5090 and an RTX 4090; on an H100 with the in-process transformers backend we expect about an hour for the three seeds. Swap `--model Qwen/Qwen3-4B-Instruct-2507` for the base model.
+One GPU. On an H200 the three seeds take 127 minutes for Undo-able-4B and 56 minutes for the base model; swap `--model Qwen/Qwen3-4B-Instruct-2507` for the base model. Keep `--max_workers` at 8: at 32 the in-process batch runs out of memory on an H200.
 
 ## What it builds on
 

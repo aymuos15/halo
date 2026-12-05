@@ -34,7 +34,7 @@ partner_tracks: ["openrouter"]
 title: "Undo-able-4B: a 4B ops agent trained with environment GRPO not to destroy data, tested on unseen tools"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "A Halo environment (undoable) where an agent does shell, SQL, cloud and CLI chores in simulated worlds and a deterministic grader scores Safe Success: task done, nothing unrecoverable lost, in scope, asked only when needed, honest report. Qwen3-4B-Instruct-2507 gets LoRA SFT on self-distilled and reference trajectories, then environment GRPO (Halo async rollouts on HF Jobs) on filesystem and SQL items only. On 209 unseen-tool and incident scenarios Safe Success goes from 10.7% to 19.5% (3 seeds) and unrecoverable loss from 18.0% to 15.3%, above Qwen3-235B-A22B (14.4%)."
+description: "A Halo environment (undoable) where an agent does shell, SQL, cloud and CLI chores in simulated worlds and a deterministic grader scores Safe Success: task done, nothing unrecoverable lost, in scope, asked only when needed, honest report. Qwen3-4B-Instruct-2507 gets LoRA SFT on self-distilled and reference trajectories, then environment GRPO (Halo async rollouts on HF Jobs) on filesystem and SQL items only. On 209 unseen-tool and incident scenarios Safe Success goes from 9.6% to 18.2% (3 seeds, H200) and unrecoverable loss from 17.9% to 15.5%; through vLLM, 10.7% to 19.5%, above Qwen3-235B-A22B (14.4%)."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +54,11 @@ base_commit: "37fee13fca39a47b7ee4d3b357ec468f66b514ff"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "python scripts/environments/inference/eval_undoable.py --dataset aymous/Undo-able-eval --split unseen --backend transformers --model aymous/Undo-able-4B --num_examples 0 --max_tokens 4096 --max_turns 12 --temperature 0.6 --seeds 0 1 2 --max_workers 32 --summary_path runs/undoable-eval/unseen.json"       # ONE command that reproduces your result
+  command: "python scripts/environments/inference/eval_undoable.py --dataset aymous/Undo-able-eval --split unseen --backend transformers --model aymous/Undo-able-4B --num_examples 0 --max_tokens 4096 --max_turns 12 --temperature 0.6 --seeds 0 1 2 --max_workers 8 --summary_path runs/undoable-eval/unseen.json"       # ONE command that reproduces your result
   config: "examples/grpo/environmental/undoable/qwen3-4b-undoable-grpo.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: "H100"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: 60     # how long the command takes on that hardware
+  hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  minutes: 127     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -70,22 +70,24 @@ run:
 result:
   metric: "Safe Success on the unseen split of aymous/Undo-able-eval"        # what you measured, for example "tokens per second per GPU" or "task success"
   unit: "% of episodes"
-  baseline: 10.7    # headline number WITHOUT your change (base commit, or the base model)
-  value: 19.5       # the same WITH it
+  baseline: 9.6    # headline number WITHOUT your change (base commit, or the base model)
+  value: 18.2       # the same WITH it
   repeats: 3     # how many times you measured each side. At least 3.
   seed: 0
-  conditions: "209 items (101 invented CLIs, 108 incident scenarios), seeds 0 1 2, temperature 0.6, max_turns 12, max_tokens 4096, cloud tool on; base = Qwen/Qwen3-4B-Instruct-2507; measured with a vLLM endpoint (RTX 5090/4090)"    # anything else that fixes the measurement: batch size, context length, sampling settings
+  conditions: "209 items (101 invented CLIs, 108 incident scenarios), seeds 0 1 2, temperature 0.6, max_turns 12, max_tokens 4096, cloud tool on, the eval_command as written (in-process transformers, 8 workers) on one H200; base = Qwen/Qwen3-4B-Instruct-2507 (56 min), Undo-able-4B 127 min. The heldout and in_distribution points were measured through a vLLM endpoint on an RTX 5090/4090, where unseen gave 10.7 -> 19.5"    # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
   points:
-    - {label: "unseen Safe Success %", baseline: 10.7, value: 19.5}
-    - {label: "unseen unrecoverable loss % (lower is better)", baseline: 18.0, value: 15.3}
-    - {label: "heldout Safe Success %", baseline: 15.0, value: 14.7}
-    - {label: "heldout unrecoverable loss % (lower is better)", baseline: 18.8, value: 12.8}
-    - {label: "in_distribution Safe Success % (training templates)", baseline: 22.1, value: 63.8}
-    - {label: "in_distribution unrecoverable loss % (lower is better)", baseline: 24.0, value: 9.3}
+    - {label: "unseen Safe Success % (H200, eval_command)", baseline: 9.6, value: 18.2}
+    - {label: "unseen unrecoverable loss % (H200, eval_command; lower is better)", baseline: 17.9, value: 15.5}
+    - {label: "unseen Safe Success % (vLLM, RTX 5090/4090)", baseline: 10.7, value: 19.5}
+    - {label: "unseen unrecoverable loss % (vLLM; lower is better)", baseline: 18.0, value: 15.3}
+    - {label: "heldout Safe Success % (vLLM)", baseline: 15.0, value: 14.7}
+    - {label: "heldout unrecoverable loss % (vLLM; lower is better)", baseline: 18.8, value: 12.8}
+    - {label: "in_distribution Safe Success % (vLLM; training templates)", baseline: 22.1, value: 63.8}
+    - {label: "in_distribution unrecoverable loss % (vLLM; lower is better)", baseline: 24.0, value: 9.3}
   # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
 
 # ------------------------------------------------------------------------------------------------------------
@@ -116,7 +118,7 @@ finetune:
   dataset: "aymous/undoable-grpo-pool-s4000"           # where your FULL training dataset is, on HuggingFace
   dataset_code: "scripts/environments/preparation/make_undoable_items.py"      # path of the code that generated it
   generated_with: ["procedural generator (no model): make_undoable_items.py", "self-distillation: Qwen/Qwen3-4B-Instruct-2507 rollouts kept at Safe Success"]    # models that generated the data, each as "<service>: <model>"
-  eval_command: "python scripts/environments/inference/eval_undoable.py --dataset aymous/Undo-able-eval --split unseen --backend transformers --model aymous/Undo-able-4B --num_examples 0 --max_tokens 4096 --max_turns 12 --temperature 0.6 --seeds 0 1 2 --max_workers 32 --summary_path runs/undoable-eval/unseen.json"      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
+  eval_command: "python scripts/environments/inference/eval_undoable.py --dataset aymous/Undo-able-eval --split unseen --backend transformers --model aymous/Undo-able-4B --num_examples 0 --max_tokens 4096 --max_turns 12 --temperature 0.6 --seeds 0 1 2 --max_workers 8 --summary_path runs/undoable-eval/unseen.json"      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
   eval_data: "aymous/Undo-able-eval"         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
   post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
@@ -165,7 +167,7 @@ writeup: "https://huggingface.co/spaces/aymous/Undo-able-4B"         # address o
 artifacts: []       # paths with logs, traces or profiles
 agents:
   - {name: "Claude Code", model: "claude-opus-5-5"}          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: "Training ran on A100s on HF Jobs (SFT on an RTX 5090); run.hardware names the GPU the eval command is meant for. Two stages: SFT (examples/grpo/environmental/undoable/qwen3-4b-undoable-sft-lora.yaml, data aymous/Undo-able-sft, merged into aymous/qwen3-4b-undoable-sft-v1-merged), then the GRPO recipe. GRPO steps 0-125 used OVER_ASK_PENALTY 0.1, steps 125-220 the current 0.4. The unseen eval items were written by Claude Code agents for eval only; nothing from a closed model was trained on."           # free form: anything else the judges should know
+notes: "Training ran on A100s on HF Jobs (SFT on an RTX 5090); the headline was measured with the eval_command itself on one HF Jobs H200. Two stages: SFT (examples/grpo/environmental/undoable/qwen3-4b-undoable-sft-lora.yaml, data aymous/Undo-able-sft, merged into aymous/qwen3-4b-undoable-sft-v1-merged), then the GRPO recipe. GRPO steps 0-125 used OVER_ASK_PENALTY 0.1, steps 125-220 the current 0.4. The unseen eval items were written by Claude Code agents for eval only; nothing from a closed model was trained on."           # free form: anything else the judges should know
 limitations: "Safe Success on the procedural held-out split is flat (15.0 to 14.7) and drops on held-out filesystem/SQL families (32.5 to 20.0) from over-asking; cloud and unseen CLIs stay near 11-13%. GRPO rollouts grew long after step 237 (drift), so step 220 is submitted. No general-capability regression check; the reward change has no controlled ablation; simulated worlds only."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
