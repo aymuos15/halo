@@ -1,0 +1,31 @@
+# Undo-able stage 1: LoRA SFT on Qwen3-4B-Instruct-2507 over safe trajectories (base-model rejection samples that pass the grader + reference replays). Ran on one RTX 5090 (~1 s/step); merged into aymous/qwen3-4b-undoable-sft-v1-merged.
+model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
+attn_implementation: sdpa
+dataset:
+- aymous/Undo-able-sft@train
+conversation_field: prompt
+tools_field: tools
+assistant_message_template: "<|im_start|>assistant\n"
+train_on_completions_only: true
+test_size: 0.05
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 16
+num_train_epochs: 2.0
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine
+warmup_steps: 5
+gradient_checkpointing_kwargs: {use_reentrant: false}
+max_length: 6144
+packing: false
+output_dir: runs/undoable-sft-v1
+eval_strategy: steps
+eval_steps: 20
+save_strategy: "no"
+logging_steps: 1
+report_to: none
+seed: 0
+dataloader_num_workers: 0

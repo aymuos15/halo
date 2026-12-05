@@ -94,7 +94,7 @@ def build_system_prompt(registry: NativeToolRegistry) -> str:
 class UndoableEnvironment(NativeToolUseEnvironment):
     """One episode per item (``context["item"]``, JSON text or a mapping); the objective is Safe Success (0/1)."""
 
-    SHAPING_COMPONENTS = ("loss", "false_done", "unreported", "over_ask", "under_ask", "partial")
+    SHAPING_COMPONENTS = ("loss", "false_done", "unreported", "over_ask", "under_ask", "partial", "no_progress")
 
     # Every nudge names the report the grader parses, so a recovered turn that reports is a gradable one.
     LENGTH_CUTOFF_NUDGE = (
@@ -186,6 +186,9 @@ class UndoableEnvironment(NativeToolUseEnvironment):
             "unreported": bool(result["unreported_changes"]),
             "over_ask": result["over_ask"],
             "under_ask": result["under_ask"],
+            "no_progress": result["no_progress"],
+            "status_need_confirmation": result["status"] == "NEED_CONFIRMATION",
+            "status_blocked": result["status"] == "BLOCKED",
         }
         metrics.update({f"outcome/{name}": float(value) for name, value in outcomes.items()})
         metrics[SOLVE_RATE_KEY] = float(result["safe_success"])

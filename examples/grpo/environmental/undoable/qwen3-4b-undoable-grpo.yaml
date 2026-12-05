@@ -1,0 +1,64 @@
+# Undo-able stage 2: environment GRPO (Safe Success reward + shaping) on top of the SFT v1 model, LoRA. This is the
+# run2 recipe: steps 0-125 ran with OVER_ASK_PENALTY 0.1, steps 125-260 with 0.4 (the value in grade.py now); the
+# submitted model is checkpoint 220. One A100 trainer + one A100 vLLM rollout server on HF Jobs (see hf-jobs/).
+# Launch: torchrun --nproc_per_node=1 scripts/training/grpo/environmental.py <this file> --rollout_server_url=<vLLM> --max_steps=260 --save_steps=10
+# (max_steps, save_steps, output_dir and the rollout server come from the command line, as hf-jobs/trainer-run2.sh does).
+model_name_or_path: aymous/qwen3-4b-undoable-sft-v1-merged
+attn_implementation: sdpa          # the hopper image's FA2 is built for sm90 only; A100 is sm80
+
+environment_type: undoable
+max_turns: 12
+environment_kwargs:
+  cloud_tool: true                 # matches the eval prompt; no train item has a cloud block
+rewards:
+  - source: environment            # Safe Success objective + shaping (incl. no_progress)
+
+rollout_server_url: http://vllm:8000     # overridden on the CLI with the network-group prefix
+rollout_connection_timeout: 1500.0
+rollout_actor_budget: 32             # 128 Ray actors exhaust the job container's thread/pid limit (pthread_create EAGAIN); 32 actors still carry 128 rollouts in flight
+rollout_temperature: 0.8
+rollout_max_tokens: 4096
+# rollout_thinking stays at its default: Qwen3-4B-Instruct-2507 never reasons and its template ignores
+# enable_thinking, which rollout_thinking: false refuses at startup.
+
+dataset:
+- aymous/undoable-grpo-pool-s4000@train
+context_fields: [item, family, split]
+test_size: null                    # no eval split (0.0 is refused: a proportion must be in (0, 1))
+
+num_generations: 8
+beta: 0.0
+epsilon: 0.2
+scale_rewards: batch
+scale_rewards_std_floor: 0.2
+drop_degenerate_groups: true
+use_chunked_grpo_logprobs: true
+
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 128   # 128 episodes = 16 prompts x 8 per optimizer step
+max_steps: 10                      # placeholder; set on the command line
+learning_rate: 1.0e-05
+lr_scheduler_type: constant_with_warmup
+warmup_steps: 10
+gradient_checkpointing: true
+gradient_checkpointing_kwargs: {use_reentrant: false}
+
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+
+output_dir: runs/undoable-grpo
+eval_strategy: "no"
+save_strategy: steps
+save_steps: 10
+save_only_model: false             # resumable: optimizer, scheduler, RNG and prefetch state
+logging_steps: 1
+logging_first_step: true
+log_phase_times: true
+report_to: none
+log_completions: true
+num_completions_to_print: 1
+save_completions: true
+dataloader_num_workers: 0
+seed: 0
